@@ -4,6 +4,7 @@ import type { BrowserSessionManager, ManagedTab } from './browser-session-manage
 
 export interface AgentLike {
   readonly id?: string
+  readonly sessionId?: string
   readonly session?: { readonly id?: string }
   followup?(message: unknown): void
 }
@@ -16,7 +17,7 @@ const STREAM_THROTTLE_MS = 180
 const MAX_DETAIL_CHARS = 72
 
 function resolveAgentSessionId(agent: AgentLike | undefined): string | undefined {
-  return agent?.session?.id || agent?.id
+  return agent?.sessionId || agent?.id || agent?.session?.id
 }
 
 function cleanSnippet(raw: string): string {

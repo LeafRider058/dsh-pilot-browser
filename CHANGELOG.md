@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-pilot-browser` will be documented in this file.
 
+## [0.1.2] - 2026-12-19
+
+### Added
+- **每次对话首次打开网页自动弹出右侧边栏**：新增 `subscribe_reveal` 自动重连订阅与 `revealTabOnce` 每会话单次唤醒门控，并结合 `ctx.sidebarRight.mounted` / `openTabs` / `focus` 实现首次打开自动弹出、跨会话排队补弹。
+- **实时 AI 独立虚拟鼠标与点击动画**：AI 操控期间常驻显示青蓝色虚拟指针与 `AI` 状态徽标，每次点击触发指针按压回弹（`dpb-cursor-press`）与双层扩散点击波纹（`dpb-click-burst`）。
+- **桌面缩放适配模式（`desktop` / `responsive`）**：在窄侧栏中以 `1366px` 逻辑桌面宽度等比缩放完整显示桌面网页，工具栏与设置页支持一键切换。
+
+### Fixed
+- **修复 AI 操控与右侧边栏画面不同步**：
+  - 兼容 DSH 0.3.0 `exec.agent.id` 会话身份解析，解决 AI 工具与侧边栏会话隔离问题。
+  - 实现 `attachTabForClient` 与 `followActive` 自动重绑定，消除新建/切换标签页及并发建表竞态导致的画面脱节。
+  - 改进 `ScreencastController`：背压时缓存并补发最新帧（不再丢尾帧）、`setVisible(true)` 自动重启停流、增加 AI 活跃期看门狗补帧、按连接追踪可见性避免后台/关闭连接误停流。
+- **修复无法输入 `#`、`@`、`!`、`！` 等特殊符号**：修正 `dispatchKeyEvent` 排除 `Shift` 修饰键与标点误映射 Windows 虚拟键码的问题，非 ASCII 全角标点走 CDP `Input.insertText`，并修复中文输入法直出标点在 `onChange` 中被直接清空的问题。
+- **修复设置页点击调节白屏崩溃**：同步提取 `e.currentTarget.value` / `checked` 避免 React `SyntheticEvent` 置空报错，并对齐 DSH `--dsw-alias-*` 亮/暗主题变量。
+- **修复瑞数 412 质询拦截与搜索跳转失效**：注入真实 Chrome UA / `Sec-CH-UA` 元数据、等待 412 自动刷新完成，并支持 Bing `ck/a` 跳转解包与 `http://` 超时自动回退 `https://`。
+
 ## [0.1.1] - 2026-12-18
 
 ### Fixed

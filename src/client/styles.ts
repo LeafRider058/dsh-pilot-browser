@@ -211,49 +211,104 @@ const CSS_TEXT = `
 .dpb-cursor-pointer {
   position: absolute;
   transform: translate(-2px, -2px);
-  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.55));
+  filter: drop-shadow(0 3px 8px rgba(15, 23, 42, 0.72));
   will-change: left, top;
+}
+
+.dpb-cursor-svg {
+  display: block;
+  transform-origin: 3px 2px;
+}
+
+.dpb-cursor-press {
+  animation: dpb-cursor-click-press 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes dpb-cursor-click-press {
+  0% { transform: scale(1) rotate(0deg); }
+  35% { transform: scale(0.74) rotate(-8deg); }
+  75% { transform: scale(1.1) rotate(2deg); }
+  100% { transform: scale(1) rotate(0deg); }
 }
 
 .dpb-cursor-badge {
   position: absolute;
-  left: 16px;
-  top: 14px;
+  left: 18px;
+  top: 15px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.86);
-  border: 1px solid rgba(96, 165, 250, 0.5);
-  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
   font-size: 10.5px;
+  font-weight: 500;
   white-space: nowrap;
-  max-width: 180px;
+  max-width: 190px;
   overflow: hidden;
   text-overflow: ellipsis;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .dpb-focus-ring {
   position: absolute;
   border-radius: 6px;
-  border: 1.5px solid rgba(96, 165, 250, 0.9);
-  background: rgba(96, 165, 250, 0.12);
-  box-shadow: 0 0 12px rgba(96, 165, 250, 0.35);
+  border: 1.5px solid rgba(56, 189, 248, 0.92);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
   transition: left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
 }
 
-.dpb-click-ripple {
+.dpb-click-burst {
   position: absolute;
-  width: 12px;
-  height: 12px;
-  margin-left: -6px;
-  margin-top: -6px;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.dpb-click-ring {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
   border-radius: 50%;
-  border: 2px solid rgba(96, 165, 250, 0.95);
-  animation: dpb-ripple 0.55s ease-out forwards;
+  border: 2px solid rgba(56, 189, 248, 0.96);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+}
+
+.dpb-click-ring-1 {
+  animation: dpb-ripple 0.62s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dpb-click-ring-2 {
+  border-color: rgba(147, 197, 253, 0.85);
+  animation: dpb-ripple-outer 0.68s 0.08s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dpb-click-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.95);
+  animation: dpb-click-dot-pop 0.4s ease-out forwards;
 }
 
 @keyframes dpb-ripple {
-  0% { transform: scale(0.5); opacity: 0.95; }
-  100% { transform: scale(3.4); opacity: 0; }
+  0% { transform: scale(0.4); opacity: 1; }
+  100% { transform: scale(3.6); opacity: 0; }
+}
+
+@keyframes dpb-ripple-outer {
+  0% { transform: scale(0.3); opacity: 0.9; }
+  100% { transform: scale(4.8); opacity: 0; }
+}
+
+@keyframes dpb-click-dot-pop {
+  0% { transform: scale(1.2); opacity: 0.95; }
+  100% { transform: scale(0.2); opacity: 0; }
 }
 
 .dpb-stage {

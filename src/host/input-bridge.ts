@@ -42,14 +42,83 @@ const SPECIAL_KEY_CODES: Readonly<Record<string, number>> = {
   F12: 123,
 }
 
+const CODE_TO_VK: Readonly<Record<string, number>> = {
+  Digit0: 48,
+  Digit1: 49,
+  Digit2: 50,
+  Digit3: 51,
+  Digit4: 52,
+  Digit5: 53,
+  Digit6: 54,
+  Digit7: 55,
+  Digit8: 56,
+  Digit9: 57,
+  KeyA: 65,
+  KeyB: 66,
+  KeyC: 67,
+  KeyD: 68,
+  KeyE: 69,
+  KeyF: 70,
+  KeyG: 71,
+  KeyH: 72,
+  KeyI: 73,
+  KeyJ: 74,
+  KeyK: 75,
+  KeyL: 76,
+  KeyM: 77,
+  KeyN: 78,
+  KeyO: 79,
+  KeyP: 80,
+  KeyQ: 81,
+  KeyR: 82,
+  KeyS: 83,
+  KeyT: 84,
+  KeyU: 85,
+  KeyV: 86,
+  KeyW: 87,
+  KeyX: 88,
+  KeyY: 89,
+  KeyZ: 90,
+  Space: 32,
+  Numpad0: 96,
+  Numpad1: 97,
+  Numpad2: 98,
+  Numpad3: 99,
+  Numpad4: 100,
+  Numpad5: 101,
+  Numpad6: 102,
+  Numpad7: 103,
+  Numpad8: 104,
+  Numpad9: 105,
+  NumpadMultiply: 106,
+  NumpadAdd: 107,
+  NumpadSubtract: 109,
+  NumpadDecimal: 110,
+  NumpadDivide: 111,
+  NumpadEnter: 13,
+  Semicolon: 186,
+  Equal: 187,
+  Comma: 188,
+  Minus: 189,
+  Period: 190,
+  Slash: 191,
+  Backquote: 192,
+  BracketLeft: 219,
+  Backslash: 220,
+  BracketRight: 221,
+  Quote: 222,
+  IntlBackslash: 226,
+}
+
 function clampCoord(val: number, max: number): number {
   if (!Number.isFinite(val)) return 0
   return Math.max(0, Math.min(max, Math.round(val)))
 }
 
-function virtualKeyCode(key: string): number {
+function virtualKeyCode(key: string, code?: string): number {
   if (key in SPECIAL_KEY_CODES) return SPECIAL_KEY_CODES[key]
-  if (key.length === 1) return key.toUpperCase().charCodeAt(0)
+  if (code && code in CODE_TO_VK) return CODE_TO_VK[code]
+  if (/^[a-zA-Z0-9]$/.test(key)) return key.toUpperCase().charCodeAt(0)
   return 0
 }
 
@@ -114,22 +183,48 @@ export async function dispatchKeyEvent(cdp: CDPSession, msg: KeyMsg): Promise<vo
   const modifiers = msg.modifiers ?? 0
   const key = msg.key
   const code = msg.code || key
-  const vk = virtualKeyCode(key)
-  const isPrintable = key.length === 1 && (modifiers & 2) === 0 && (modifiers & 4) === 0 && (modifiers & 8) === 0
+  const vk = virtualKeyCode(key, code)
+  const hasAlt = (modifiers & 1) !== 0
+  const hasCtrl = (modifiers & 2) !== 0
+  const hasMeta = (modifiers & 4) !== 0
+  // Allow Shift (bit 8) and AltGr (Ctrl+Alt) printable characters, while treating Ctrl/Meta/Alt shortcuts as non-printable.
+  const isShortcut = hasMeta || (hasCtrl && !hasAlt) || (hasAlt && !hasCtrl)
+  const printableText = msg.text ?? (key.length === 1 ? key : '')
 
   if (msg.action === 'keyDown') {
+    if (!isShortcut && printableText.length > 0) {
+      const hasNonAscii = [...printableText].some((ch) => ch.charCodeAt(0) > 0x7f)
+      if (printableText.length > 1 || hasNonAscii) {
+        await cdp.send('Input.insertText', { text: printableText })
+        return
+      }
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+        modifiers,
+        text: printableText,
+        unmodifiedText: printableText,
+      })
+      return
+    }
+
     await cdp.send('Input.dispatchKeyEvent', {
-      type: isPrintable ? 'keyDown' : 'rawKeyDown',
+      type: 'rawKeyDown',
       key,
       code,
       windowsVirtualKeyCode: vk,
       nativeVirtualKeyCode: vk,
       modifiers,
-      ...(isPrintable ? { text: msg.text ?? key, unmodifiedText: key } : {}),
       ...(key === 'Enter' ? { text: '\r' } : {}),
     })
     return
   }
+
+  const keyHasNonAscii = [...key].some((ch) => ch.charCodeAt(0) > 0x7f)
+  if (keyHasNonAscii && vk === 0) return
 
   await cdp.send('Input.dispatchKeyEvent', {
     type: 'keyUp',

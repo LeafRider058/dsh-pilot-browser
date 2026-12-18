@@ -56,6 +56,7 @@ export async function aiClick(
     bbox: opts.bbox,
     label: opts.label,
     button,
+    durationMs: 260,
   })
 
   await raceWithSignal(
@@ -82,8 +83,13 @@ export async function aiClick(
     )
   }
 
-  await sleepWithSignal(90, opts.signal)
+  await sleepWithSignal(120, opts.signal)
   await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
+  setTimeout(() => {
+    if (!tab.page.isClosed()) {
+      void tab.screencast.captureSnapshotFrame()
+    }
+  }, 350)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }
 

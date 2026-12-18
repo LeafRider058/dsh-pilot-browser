@@ -25,6 +25,14 @@ import {
   unwrapRedirectUrl,
 } from './url-utils.ts'
 
+export interface TabEventListener {
+  readonly onNavState?: (state: TabNavState) => void
+  readonly onHudState?: (hud: HudState) => void
+  readonly onCursorEvent?: (cursor: CursorEventPayload) => void
+  readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
+  readonly onFrame?: (frame: Uint8Array) => void
+}
+
 export interface ManagedTab {
   readonly key: string
   readonly sessionId: string
@@ -35,8 +43,10 @@ export interface ManagedTab {
   readonly refMap: Map<string, SnapshotRefTarget>
   readonly resumeWaiters: Set<() => void>
   readonly actionLog: ActionLogEntry[]
+  readonly listeners: Set<TabEventListener>
   pausedByUser: boolean
   cursorPos: { x: number; y: number }
+  lastCursor?: CursorEventPayload
   viewport: { width: number; height: number; dpr: number }
   navState: TabNavState
   hud: HudState
@@ -102,12 +112,16 @@ export class BrowserSessionManager {
   private browser: Browser | null = null
   private launching: Promise<Browser> | null = null
   private readonly contexts = new Map<string, BrowserContext>()
+  private readonly creatingContexts = new Map<string, Promise<BrowserContext>>()
   private readonly tabs = new Map<string, ManagedTab>()
+  private readonly creatingTabs = new Map<string, Promise<ManagedTab>>()
   private readonly activeTabBySession = new Map<string, string>()
+  private readonly revealedSessions = new Set<string>()
   private readonly settingsStore?: SettingsStore
   private actionSeq = 0
   private disposed = false
   onRevealTab?: (sessionId: string, tabId: string, url?: string) => void
+  onActiveTabChanged?: (sessionId: string, tab: ManagedTab) => void
 
   constructor(settingsStore?: SettingsStore) {
     this.settingsStore = settingsStore
@@ -194,27 +208,36 @@ export class BrowserSessionManager {
     throwIfAborted(signal)
     const existing = this.contexts.get(sessionId)
     if (existing) return existing
-    const browser = await this.ensureBrowser(signal)
-    const major = extractChromeMajorVersion(browser.version())
-    const userAgent = buildRealisticUserAgent(major)
-    const context = await raceWithSignal(
-      browser.newContext({
-        viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
-        deviceScaleFactor: 1,
-        ignoreHTTPSErrors: true,
-        userAgent,
-        locale: 'zh-CN',
-        extraHTTPHeaders: {
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        },
-      }),
-      signal,
-    )
-    context.on('close', () => {
-      this.contexts.delete(sessionId)
-    })
-    this.contexts.set(sessionId, context)
-    return context
+    let pending = this.creatingContexts.get(sessionId)
+    if (!pending) {
+      pending = (async () => {
+        const browser = await this.ensureBrowser()
+        const major = extractChromeMajorVersion(browser.version())
+        const userAgent = buildRealisticUserAgent(major)
+        const context = await browser.newContext({
+          viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
+          deviceScaleFactor: 1,
+          ignoreHTTPSErrors: true,
+          userAgent,
+          locale: 'zh-CN',
+          extraHTTPHeaders: {
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          },
+        })
+        context.on('close', () => {
+          this.contexts.delete(sessionId)
+        })
+        this.contexts.set(sessionId, context)
+        return context
+      })()
+      this.creatingContexts.set(sessionId, pending)
+      pending.finally(() => {
+        if (this.creatingContexts.get(sessionId) === pending) {
+          this.creatingContexts.delete(sessionId)
+        }
+      }).catch(() => undefined)
+    }
+    return raceWithSignal(pending, signal)
   }
 
   async ensureTab(
@@ -233,11 +256,34 @@ export class BrowserSessionManager {
       return existing
     }
 
+    let pending = this.creatingTabs.get(key)
+    if (!pending) {
+      pending = this.createManagedTab(sessionId, tabId, viewport)
+      this.creatingTabs.set(key, pending)
+      pending.finally(() => {
+        if (this.creatingTabs.get(key) === pending) {
+          this.creatingTabs.delete(key)
+        }
+      }).catch(() => undefined)
+    }
+    const tab = await raceWithSignal(pending, signal)
+    if (viewport) {
+      await this.resize(tab, viewport.width, viewport.height, viewport.dpr)
+    }
+    return tab
+  }
+
+  private async createManagedTab(
+    sessionId: string,
+    tabId: string,
+    viewport?: { width?: number; height?: number; dpr?: number },
+  ): Promise<ManagedTab> {
+    const key = `${sessionId}:${tabId}`
     const vp = clampViewport(viewport?.width, viewport?.height, viewport?.dpr)
-    const context = await this.ensureContext(sessionId, signal)
-    const page = await raceWithSignal(context.newPage(), signal)
-    await raceWithSignal(page.setViewportSize({ width: vp.width, height: vp.height }), signal)
-    const cdp = await raceWithSignal(context.newCDPSession(page), signal)
+    const context = await this.ensureContext(sessionId)
+    const page = await context.newPage()
+    await page.setViewportSize({ width: vp.width, height: vp.height })
+    const cdp = await context.newCDPSession(page)
     const major = extractChromeMajorVersion(page.context().browser()?.version() ?? '')
     const userAgent = buildRealisticUserAgent(major)
     const cdpPlatform = process.platform === 'darwin' ? 'MacIntel' : process.platform === 'linux' ? 'Linux x86_64' : 'Win32'
@@ -254,8 +300,10 @@ export class BrowserSessionManager {
       cdp,
       getViewport: () => ({ width: managed.viewport.width, height: managed.viewport.height }),
       getQuality: () => this.getSettings().screencastQuality,
+      hasSubscribers: () => this.hasTabListeners(managed),
+      isActive: () => managed.hud.controlMode === 'ai' || managed.navState.loading,
       onFrame: (frame) => {
-        managed.onFrame?.(frame)
+        this.emitFrame(managed, frame)
       },
     })
 
@@ -269,6 +317,7 @@ export class BrowserSessionManager {
       refMap: new Map(),
       resumeWaiters: new Set(),
       actionLog: [],
+      listeners: new Set(),
       pausedByUser: false,
       cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
       viewport: vp,
@@ -320,12 +369,13 @@ export class BrowserSessionManager {
         canGoForward: hist.canGoForward,
         ...(errorOverride ? { error: errorOverride } : {}),
       }
-      managed.onNavState?.(managed.navState)
+      this.emitNavState(managed, managed.navState)
     }
 
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) {
         void syncNavState()
+        void screencast.captureSnapshotFrame()
       }
     })
     page.on('domcontentloaded', () => {
@@ -336,7 +386,13 @@ export class BrowserSessionManager {
       void syncNavState(false)
       void screencast.captureSnapshotFrame()
       if (managed.hud.phase === 'navigating') {
-        this.setHud(managed, 'idle', '就绪 · 自由浏览模式', managed.hud.controlMode)
+        const mode = managed.hud.controlMode
+        this.setHud(
+          managed,
+          'idle',
+          mode === 'ai' ? 'AI 操控就绪' : '就绪 · 自由浏览模式',
+          mode,
+        )
       }
     })
     page.on('popup', (popup) => {
@@ -379,10 +435,45 @@ export class BrowserSessionManager {
       void screencast.dispose()
     })
 
+    const prevActive = this.activeTabBySession.get(sessionId)
     this.tabs.set(key, managed)
     this.activeTabBySession.set(sessionId, tabId)
     await screencast.start()
+    if (prevActive !== tabId) {
+      this.onActiveTabChanged?.(sessionId, managed)
+    }
     return managed
+  }
+
+  addTabListener(tab: ManagedTab, listener: TabEventListener): () => void {
+    tab.listeners.add(listener)
+    return () => {
+      tab.listeners.delete(listener)
+    }
+  }
+
+  hasTabListeners(tab: ManagedTab): boolean {
+    return tab.listeners.size > 0 || Boolean(tab.onFrame)
+  }
+
+  private emitNavState(tab: ManagedTab, state: TabNavState): void {
+    tab.onNavState?.(state)
+    for (const l of tab.listeners) l.onNavState?.(state)
+  }
+
+  private emitHudState(tab: ManagedTab, hud: HudState): void {
+    tab.onHudState?.(hud)
+    for (const l of tab.listeners) l.onHudState?.(hud)
+  }
+
+  private emitActionLog(tab: ManagedTab, entries: readonly ActionLogEntry[]): void {
+    tab.onActionLog?.(entries)
+    for (const l of tab.listeners) l.onActionLog?.(entries)
+  }
+
+  private emitFrame(tab: ManagedTab, frame: Uint8Array): void {
+    tab.onFrame?.(frame)
+    for (const l of tab.listeners) l.onFrame?.(frame)
   }
 
   getTab(sessionId: string, tabId: string): ManagedTab | undefined {
@@ -416,8 +507,63 @@ export class BrowserSessionManager {
   setActiveTab(sessionId: string, tabId: string): ManagedTab | undefined {
     const tab = this.getTab(sessionId, tabId)
     if (!tab || tab.page.isClosed()) return undefined
+    const prev = this.activeTabBySession.get(sessionId)
     this.activeTabBySession.set(sessionId, tabId)
+    if (prev !== tabId) {
+      this.onActiveTabChanged?.(sessionId, tab)
+    }
     return tab
+  }
+
+  async attachTabForClient(
+    sessionId: string,
+    clientTabId: string,
+    options?: {
+      readonly targetTabId?: string
+      readonly followActive?: boolean
+      readonly viewport?: { readonly width?: number; readonly height?: number; readonly dpr?: number }
+      readonly isTabOccupied?: (tabKey: string) => boolean
+    },
+  ): Promise<{ readonly tab: ManagedTab; readonly adopted: boolean }> {
+    const applyViewport = async (tab: ManagedTab): Promise<void> => {
+      if (options?.viewport) {
+        await this.resize(tab, options.viewport.width, options.viewport.height, options.viewport.dpr)
+      }
+    }
+
+    if (options?.targetTabId) {
+      const targetPending = this.creatingTabs.get(`${sessionId}:${options.targetTabId}`)
+      if (targetPending) await targetPending.catch(() => undefined)
+      const targeted = this.getTab(sessionId, options.targetTabId)
+      if (targeted && !targeted.page.isClosed()) {
+        await applyViewport(targeted)
+        return { tab: targeted, adopted: true }
+      }
+    }
+
+    const ownPending = this.creatingTabs.get(`${sessionId}:${clientTabId}`)
+    if (ownPending) await ownPending.catch(() => undefined)
+    const own = this.getTab(sessionId, clientTabId)
+    if (own && !own.page.isClosed()) {
+      await applyViewport(own)
+      return { tab: own, adopted: true }
+    }
+
+    if (options?.followActive !== false) {
+      for (const [k, p] of this.creatingTabs.entries()) {
+        if (k.startsWith(`${sessionId}:`)) {
+          await p.catch(() => undefined)
+        }
+      }
+      const active = this.getActiveTab(sessionId)
+      if (active && !active.page.isClosed() && (!options?.isTabOccupied?.(active.key) || active.hud.controlMode === 'ai')) {
+        await applyViewport(active)
+        return { tab: active, adopted: true }
+      }
+    }
+
+    const created = await this.ensureTab(sessionId, clientTabId, options?.viewport)
+    return { tab: created, adopted: false }
   }
 
   listTabs(sessionId: string): Array<{ tabId: string; url: string; title: string; active: boolean }> {
@@ -438,7 +584,9 @@ export class BrowserSessionManager {
 
   emitCursor(tab: ManagedTab, cursor: CursorEventPayload): void {
     tab.cursorPos = { x: cursor.x, y: cursor.y }
+    tab.lastCursor = cursor.action === 'hide' ? undefined : cursor
     tab.onCursorEvent?.(cursor)
+    for (const l of tab.listeners) l.onCursorEvent?.(cursor)
   }
 
   getSessionTabs(sessionId: string): ManagedTab[] {
@@ -455,6 +603,18 @@ export class BrowserSessionManager {
     this.onRevealTab?.(sessionId, tabId, url)
   }
 
+  hasRevealedSession(sessionId: string): boolean {
+    return this.revealedSessions.has(sessionId)
+  }
+
+  revealTabOnce(sessionId: string, tabId: string, url?: string): boolean {
+    if (!this.getSettings().autoRevealSidebar) return false
+    if (this.revealedSessions.has(sessionId)) return false
+    this.revealedSessions.add(sessionId)
+    this.notifyRevealTab(sessionId, tabId, url)
+    return true
+  }
+
   recordAction(tab: ManagedTab, kind: ActionLogKind, text: string, detail?: string): void {
     this.actionSeq += 1
     const entry: ActionLogEntry = {
@@ -468,7 +628,7 @@ export class BrowserSessionManager {
     if (tab.actionLog.length > 15) {
       tab.actionLog.splice(0, tab.actionLog.length - 15)
     }
-    tab.onActionLog?.([...tab.actionLog])
+    this.emitActionLog(tab, [...tab.actionLog])
   }
 
   setPausedByUser(tab: ManagedTab, paused: boolean, note?: string): void {
@@ -521,7 +681,7 @@ export class BrowserSessionManager {
       ...(detail ? { detail } : {}),
       pausedByUser: tab.pausedByUser,
     }
-    tab.onHudState?.(tab.hud)
+    this.emitHudState(tab, tab.hud)
   }
 
   async navigate(tab: ManagedTab, rawInput: string, signal?: AbortSignal): Promise<void> {
@@ -529,14 +689,23 @@ export class BrowserSessionManager {
     const normalized = normalizeAddressInput(rawInput, this.getSettings().searchEngine)
     if (!normalized.ok) {
       tab.navState = { ...tab.navState, loading: false, error: normalized.reason }
-      tab.onNavState?.(tab.navState)
+      this.emitNavState(tab, tab.navState)
       return
     }
     const targetUrl = normalized.url
     const hostLabel = extractHostLabel(targetUrl)
+    const prevOrigin = (() => {
+      try {
+        const u = tab.page.url()
+        return u && u !== 'about:blank' ? new URL(u).origin : ''
+      } catch {
+        return ''
+      }
+    })()
+    const preservedMode = tab.hud.controlMode
     tab.navState = { ...tab.navState, url: targetUrl, loading: true, error: undefined }
-    tab.onNavState?.(tab.navState)
-    this.setHud(tab, 'navigating', `正在打开 ${hostLabel}…`)
+    this.emitNavState(tab, tab.navState)
+    this.setHud(tab, 'navigating', `正在打开 ${hostLabel}…`, preservedMode)
 
     try {
       const stopLoading = (): void => {
@@ -599,31 +768,47 @@ export class BrowserSessionManager {
       }
 
       await raceWithSignal(tab.screencast.captureSnapshotFrame(), signal)
+      const finalUrl = tab.page.url() === 'about:blank' ? targetUrl : tab.page.url()
+      const nextOrigin = (() => {
+        try {
+          return finalUrl ? new URL(finalUrl).origin : ''
+        } catch {
+          return ''
+        }
+      })()
+      if (nextOrigin && nextOrigin !== prevOrigin) {
+        tab.screencast.scheduleRestart()
+      }
       const title = await tab.page.title().catch(() => '')
       const hist = await tab.cdp.send('Page.getNavigationHistory').catch(() => null) as {
         currentIndex: number
         entries: unknown[]
       } | null
       tab.navState = {
-        url: tab.page.url() === 'about:blank' ? targetUrl : tab.page.url(),
+        url: finalUrl,
         title: title || hostLabel,
         loading: false,
         canGoBack: hist ? hist.currentIndex > 0 : tab.navState.canGoBack,
         canGoForward: hist ? hist.currentIndex < hist.entries.length - 1 : tab.navState.canGoForward,
       }
-      tab.onNavState?.(tab.navState)
-      this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
+      this.emitNavState(tab, tab.navState)
+      this.setHud(
+        tab,
+        'idle',
+        preservedMode === 'ai' ? 'AI 操控就绪' : '就绪 · 自由浏览模式',
+        preservedMode,
+      )
     } catch (err) {
       if (signal?.aborted) {
         tab.navState = { ...tab.navState, loading: false }
-        tab.onNavState?.(tab.navState)
-        this.setHud(tab, 'idle', '操作已取消')
+        this.emitNavState(tab, tab.navState)
+        this.setHud(tab, 'idle', '操作已取消', preservedMode)
         throw err
       }
       const msg = err instanceof Error ? err.message : String(err)
       tab.navState = { ...tab.navState, loading: false, error: `加载失败：${msg}` }
-      tab.onNavState?.(tab.navState)
-      this.setHud(tab, 'idle', '页面加载出错')
+      this.emitNavState(tab, tab.navState)
+      this.setHud(tab, 'idle', '页面加载出错', preservedMode)
     }
   }
 
@@ -649,7 +834,7 @@ export class BrowserSessionManager {
     const url = tab.navState.url || tab.page.url()
     if (!url || url === 'about:blank') return
     tab.navState = { ...tab.navState, loading: true, error: undefined }
-    tab.onNavState?.(tab.navState)
+    this.emitNavState(tab, tab.navState)
     this.setHud(tab, 'navigating', `正在刷新 ${extractHostLabel(url)}…`)
     try {
       await tab.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
@@ -657,10 +842,10 @@ export class BrowserSessionManager {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       tab.navState = { ...tab.navState, loading: false, error: `刷新失败：${msg}` }
-      tab.onNavState?.(tab.navState)
+      this.emitNavState(tab, tab.navState)
     } finally {
       tab.navState = { ...tab.navState, loading: false }
-      tab.onNavState?.(tab.navState)
+      this.emitNavState(tab, tab.navState)
       this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
     }
   }
@@ -672,7 +857,7 @@ export class BrowserSessionManager {
       // ignore
     }
     tab.navState = { ...tab.navState, loading: false }
-    tab.onNavState?.(tab.navState)
+    this.emitNavState(tab, tab.navState)
     this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
   }
 
@@ -702,6 +887,8 @@ export class BrowserSessionManager {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.revealedSessions.delete(sessionId)
+    this.activeTabBySession.delete(sessionId)
     for (const tab of [...this.tabs.values()]) {
       if (tab.sessionId === sessionId) {
         await this.closeTab(sessionId, tab.tabId)

@@ -13,7 +13,9 @@ import {
 import { normalizeAddressInput, extractHostLabel, unwrapRedirectUrl, isRedirectTrampolineUrl } from '../src/host/url-utils.ts'
 import { computeFittedStageSize, computeRemoteViewport } from '../src/client/viewport-layout.ts'
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
-import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
+import { PILOT_TOOL_NAMES, resolveSessionId } from '../src/host/pilot-tools.ts'
+import { dispatchKeyEvent } from '../src/host/input-bridge.ts'
+import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
 import { checkLocalAccess } from '../src/host/local-auth.ts'
@@ -534,4 +536,203 @@ test('abortReasonOf & raceWithSignal preserve DSH plain AgentCancelCause object 
   setTimeout(() => ac.abort(cause), 20)
   await assert.rejects(p, (err) => err === cause)
   assert.equal(abortReasonOf(ac.signal), cause)
+})
+
+test('resolveSessionId supports DSH 0.3.0 agent.id as well as agent.sessionId and agent.session.id', () => {
+  assert.equal(resolveSessionId({ agent: { id: 'sess-030', session: {} } }), 'sess-030')
+  assert.equal(resolveSessionId({ agent: { sessionId: 's1', id: 's2' } }), 's1')
+  assert.equal(resolveSessionId({ agent: { session: { id: 's3' } } }), 's3')
+  assert.equal(resolveSessionId({ sessionId: 's4' }), 's4')
+  assert.equal(resolveSessionId(undefined), 'default')
+})
+
+test('client auto-reveal subscribes via subscribe_reveal and opens sidebar once per session', () => {
+  const clientCode = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+  let loadedModule = null
+  const mockWindow = {
+    __ModuleLoader__: {
+      load(entry) {
+        loadedModule = entry
+      },
+    },
+  }
+
+  const sockets = []
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url
+      this.sent = []
+      this.readyState = 1
+      sockets.push(this)
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data))
+    }
+    close() {}
+  }
+
+  vm.runInNewContext(
+    clientCode,
+    {
+      window: mockWindow,
+      globalThis: mockWindow,
+      WebSocket: MockWebSocket,
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+    },
+    { filename: 'lib/client.js' },
+  )
+
+  const mockReact = {
+    useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useImperativeHandle: () => {},
+    useSyncExternalStore: (_sub, snap) => snap(),
+  }
+  const mockJsx = { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
+  const exports = loadedModule.factory((id) => {
+    if (id === 'react') return mockReact
+    if (id === 'react/jsx-runtime') return mockJsx
+    throw new Error(`Unexpected require: ${id}`)
+  })
+
+  let mountedSid = 'sess-A'
+  let mountedListener = null
+  const openedCalls = []
+  const disposers = []
+
+  const mockCtx = {
+    sidebarRightTabs: { register: () => () => {} },
+    sidebarRight: {
+      mounted: {
+        getSnapshot: () => mountedSid,
+        subscribe: (fn) => {
+          mountedListener = fn
+          return () => { mountedListener = null }
+        },
+      },
+      openTabs: { getSnapshot: () => [] },
+      openTab: (kind, opts) => { openedCalls.push({ kind, opts }) },
+    },
+    slots: { inject: (_n, f) => f(), register: () => () => {} },
+    effect: (fn) => {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+      return () => {}
+    },
+  }
+
+  exports.apply(mockCtx)
+  assert.equal(sockets.length, 1)
+  const ws = sockets[0]
+  ws.onopen()
+  assert.deepEqual(ws.sent, [{ type: 'subscribe_reveal' }])
+
+  // First reveal for sess-A opens sidebar once
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-main', url: 'https://example.com' }) })
+  // Second reveal for sess-A is ignored (once per conversation)
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-2', url: 'https://example.org' }) })
+  assert.equal(openedCalls.length, 1)
+  assert.equal(openedCalls[0].kind, 'pilot-browser')
+  assert.equal(openedCalls[0].opts.revealIfOpened, true)
+  assert.equal(openedCalls[0].opts.params.tabId, 'pilot-main')
+
+  // Reveal for sess-B while sess-A is mounted gets queued, then fires when user switches to sess-B
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-B', tabId: 'pilot-main', url: 'https://bupt.edu.cn' }) })
+  assert.equal(openedCalls.length, 1)
+  mountedSid = 'sess-B'
+  mountedListener?.()
+  assert.equal(openedCalls.length, 2)
+  assert.equal(openedCalls[1].opts.params.url, 'https://bupt.edu.cn')
+
+  for (const d of disposers) d()
+})
+
+test('dispatchKeyEvent preserves shifted ASCII symbols, routes non-ASCII to insertText, and keeps shortcuts raw', async () => {
+  const calls = []
+  const fakeCdp = {
+    async send(method, params) {
+      calls.push({ method, params })
+      return {}
+    },
+  }
+
+  // Shifted '#' (Digit3, modifiers=8): must be keyDown with text '#', vk=51 (Digit3), NOT 35 (VK_END)
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: '#', code: 'Digit3', modifiers: 8 })
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: '@', code: 'Digit2', modifiers: 8 })
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: '!', code: 'Digit1', modifiers: 8 })
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: 'A', code: 'KeyA', modifiers: 8 })
+  assert.equal(calls[0].method, 'Input.dispatchKeyEvent')
+  assert.equal(calls[0].params.type, 'keyDown')
+  assert.equal(calls[0].params.text, '#')
+  assert.equal(calls[0].params.windowsVirtualKeyCode, 51)
+  assert.equal(calls[1].params.text, '@')
+  assert.equal(calls[1].params.windowsVirtualKeyCode, 50)
+  assert.equal(calls[2].params.text, '!')
+  assert.equal(calls[2].params.windowsVirtualKeyCode, 49)
+  assert.equal(calls[3].params.text, 'A')
+  assert.equal(calls[3].params.windowsVirtualKeyCode, 65)
+
+  // Non-ASCII Chinese punctuation '！' must route to Input.insertText
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: '！', code: 'Digit1', modifiers: 8 })
+  assert.equal(calls[4].method, 'Input.insertText')
+  assert.equal(calls[4].params.text, '！')
+
+  // Shortcut Ctrl+A must remain rawKeyDown without text
+  await dispatchKeyEvent(fakeCdp, { type: 'key', action: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2 })
+  assert.equal(calls[5].method, 'Input.dispatchKeyEvent')
+  assert.equal(calls[5].params.type, 'rawKeyDown')
+  assert.equal(calls[5].params.text, undefined)
+  assert.equal(calls[5].params.windowsVirtualKeyCode, 65)
+})
+
+test('ScreencastController defers latest backpressured frame and restarts when setVisible(true) after stop', async () => {
+  const handlers = new Map()
+  const cdpCalls = []
+  const fakeCdp = {
+    on(ev, fn) { handlers.set(ev, fn) },
+    off(ev) { handlers.delete(ev) },
+    async send(method, params) {
+      cdpCalls.push({ method, params })
+      if (method === 'Page.captureScreenshot') {
+        return { data: Buffer.from([0xff, 0xd8, 0x01]).toString('base64') }
+      }
+      return {}
+    },
+  }
+
+  const emitted = []
+  const sc = new ScreencastController({
+    cdp: fakeCdp,
+    getViewport: () => ({ width: 800, height: 600 }),
+    onFrame: (f) => emitted.push(decodeScreencastFrame(f)),
+  })
+
+  await sc.start()
+  const onFrame = handlers.get('Page.screencastFrame')
+  const img = (b) => Buffer.from([0xff, 0xd8, b]).toString('base64')
+
+  await onFrame({ data: img(1), sessionId: 1 })
+  await onFrame({ data: img(2), sessionId: 2 })
+  // Frame 3 & 4 arrive before acks -> frame 4 overwrites frame 3 in deferred buffer
+  await onFrame({ data: img(3), sessionId: 3 })
+  await onFrame({ data: img(4), sessionId: 4 })
+  assert.equal(emitted.length, 2)
+
+  // Acking seq 1 drops in-flight count to 1 -> deferred frame 4 flushes immediately!
+  sc.ack(1)
+  assert.equal(emitted.length, 3)
+  assert.equal(emitted[2].payload[2], 4)
+
+  // If stopped while still marked visible, setVisible(true) must restart screencast
+  await sc.stop()
+  await sc.setVisible(true)
+  const startCalls = cdpCalls.filter((c) => c.method === 'Page.startScreencast')
+  assert.equal(startCalls.length, 2)
+
+  await sc.dispose()
 })

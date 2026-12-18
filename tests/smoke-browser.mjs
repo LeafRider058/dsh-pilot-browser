@@ -175,13 +175,18 @@ try {
   ws.send(JSON.stringify({ type: 'mouse', action: 'down', x: 100, y: 60, button: 'left', clickCount: 1 }))
   ws.send(JSON.stringify({ type: 'mouse', action: 'up', x: 100, y: 60, button: 'left', clickCount: 1 }))
 
-  // Click input at (100, 125) and insert Chinese text
+  // Click input at (100, 125) and insert Chinese text + shifted special symbols (#@!) + full-width punctuation (！)
   ws.send(JSON.stringify({ type: 'mouse', action: 'down', x: 100, y: 125, button: 'left', clickCount: 1 }))
   ws.send(JSON.stringify({ type: 'mouse', action: 'up', x: 100, y: 125, button: 'left', clickCount: 1 }))
-  ws.send(JSON.stringify({ type: 'insert_text', text: '你好 DSH' }))
+  ws.send(JSON.stringify({ type: 'insert_text', text: '你好' }))
+  for (const [key, code] of [['#', 'Digit3'], ['@', 'Digit2'], ['!', 'Digit1']]) {
+    ws.send(JSON.stringify({ type: 'key', action: 'keyDown', key, code, modifiers: 8, text: key }))
+    ws.send(JSON.stringify({ type: 'key', action: 'keyUp', key, code, modifiers: 8 }))
+  }
+  ws.send(JSON.stringify({ type: 'insert_text', text: '！' }))
+  await new Promise((r) => setTimeout(r, 150))
 
-  // Verify via navigation or evaluate: trigger navigation after verifying title changed
-  // Note: document.title updates synchronously in DOM; let's navigate to page2 and check history back/forward
+  // Navigate to page2 and go back to verify title preserved all typed characters (#@!！)
   ws.send(JSON.stringify({ type: 'navigate', url: `${origin}/page2` }))
   await waitFor(() => lastNav?.title === 'Smoke Page 2' && lastNav?.canGoBack === true, 15_000, 'page2 load')
 

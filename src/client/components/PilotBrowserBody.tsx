@@ -27,7 +27,7 @@ export interface TabInfoLike {
     readonly id: string
     readonly title: string
     readonly visible: boolean
-    readonly navigation: { readonly params?: { readonly url?: string } }
+    readonly navigation: { readonly params?: { readonly url?: string; readonly tabId?: string } }
     readonly actions: {
       bindCommands(commands: { readonly refresh?: () => void }): () => void
     }
@@ -71,9 +71,13 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   viewportModeRef.current = viewportMode
   const lastSentVpRef = useRef<{ width: number; height: number; dpr: number } | null>(null)
   const composingRef = useRef(false)
+  const lastComposedRef = useRef<{ text: string; at: number }>({ text: '', at: 0 })
   const lastMoveAtRef = useRef(0)
+  const tabVisibleRef = useRef(tab.visible)
+  tabVisibleRef.current = tab.visible
 
   const initialUrlRef = useRef(tab.navigation.params?.url)
+  const initialTargetTabIdRef = useRef(tab.navigation.params?.tabId)
 
   const syncViewportSize = (force = false): void => {
     const rect = wrapRef.current?.getBoundingClientRect()
@@ -100,6 +104,8 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     const client = new PilotBrowserWsClient({
       sessionId,
       tabId: tab.id,
+      getTargetTabId: () => initialTargetTabIdRef.current,
+      followActive: true,
       getViewport: () => {
         const rect = wrapRef.current?.getBoundingClientRect()
         const vp = computeRemoteViewport(
@@ -135,6 +141,10 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           settings: msg.settings ?? prev.settings,
           hostError: undefined,
         }))
+        if (msg.cursor) {
+          cursorRef.current?.pushEvent(msg.cursor)
+        }
+        wsRef.current?.setVisibility(tabVisibleRef.current)
         lastSentVpRef.current = null
         requestAnimationFrame(() => syncViewportSize(true))
       },
@@ -206,14 +216,16 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
       },
     })
     wsRef.current = client
-    const unbind = tab.actions.bindCommands({ refresh: () => { client.reload() } })
 
     return () => {
-      unbind()
       client.dispose()
       if (wsRef.current === client) wsRef.current = null
     }
-  }, [sessionId, tab.id, tab.actions])
+  }, [sessionId, tab.id])
+
+  useEffect(() => {
+    return tab.actions.bindCommands({ refresh: () => { wsRef.current?.reload() } })
+  }, [tab.actions])
 
   useEffect(() => {
     wsRef.current?.setVisibility(tab.visible)
@@ -326,14 +338,20 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     if (composingRef.current || e.nativeEvent.isComposing) return
     if (e.key === 'Escape' && isAiWorking) return
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return
-    if (e.key === 'Process' || e.key === 'Dead') return
+    if (e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') return
     e.preventDefault()
-    wsRef.current?.sendKey('keyDown', e.key, e.code, eventModifiers(e))
+    const mods = eventModifiers(e)
+    const isShortcut = e.metaKey || (e.ctrlKey && !e.altKey) || (e.altKey && !e.ctrlKey)
+    if (e.key.length === 1 && !isShortcut) {
+      wsRef.current?.sendKey('keyDown', e.key, e.code, mods, e.key)
+      return
+    }
+    wsRef.current?.sendKey('keyDown', e.key, e.code, mods)
   }
 
   const handleKeyUp = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (composingRef.current || e.nativeEvent.isComposing) return
-    if (e.key === 'Process' || e.key === 'Dead') return
+    if (e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') return
     e.preventDefault()
     wsRef.current?.sendKey('keyUp', e.key, e.code, eventModifiers(e))
   }
@@ -344,9 +362,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
   const handleCompositionEnd = (e: CompositionEvent<HTMLTextAreaElement>): void => {
     composingRef.current = false
-    const text = e.data
+    const text = e.data || imeRef.current?.value || ''
     if (imeRef.current) imeRef.current.value = ''
-    if (text) wsRef.current?.insertText(text)
+    if (text) {
+      lastComposedRef.current = { text, at: performance.now() }
+      wsRef.current?.insertText(text)
+    }
   }
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
@@ -499,10 +520,15 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
           onPaste={handlePaste}
-          onChange={() => {
-            if (!composingRef.current && imeRef.current) {
-              imeRef.current.value = ''
+          onChange={(e) => {
+            if (composingRef.current) return
+            const val = e.currentTarget.value
+            e.currentTarget.value = ''
+            if (!val) return
+            if (val === lastComposedRef.current.text && performance.now() - lastComposedRef.current.at < 50) {
+              return
             }
+            wsRef.current?.insertText(val)
           }}
         />
         <div className="dpb-stage" style={stageStyle}>
@@ -520,6 +546,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           {settings.showVirtualCursor && (
             <VirtualCursorOverlay
               ref={cursorRef}
+              aiActive={hud.controlMode === 'ai' || isAiWorking}
               getRemoteViewport={() => remoteVpRef.current}
             />
           )}

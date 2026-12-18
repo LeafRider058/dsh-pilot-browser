@@ -8,6 +8,7 @@ import {
   type BrowserInstallState,
   type ClientMessage,
   type CursorEventPayload,
+  type DecodedScreencastFrame,
   type HostMessage,
   type KeyEventKind,
   type MouseActionKind,
@@ -19,6 +20,8 @@ import { resolveWsUrl } from './transport-url.ts'
 export interface WsClientCallbacks {
   readonly sessionId: string
   readonly tabId: string
+  readonly getTargetTabId?: () => string | undefined
+  readonly followActive?: boolean
   readonly getViewport: () => { readonly width: number; readonly height: number; readonly dpr: number }
   readonly getInitialUrl: () => string | undefined
   readonly onConnectedChange: (connected: boolean, detail?: string) => void
@@ -40,6 +43,7 @@ export class PilotBrowserWsClient {
   private backoffMs = 500
   private reconnectAttempts = 0
   private decodingFrame = false
+  private pendingFrame: DecodedScreencastFrame | null = null
 
   constructor(private readonly cb: WsClientCallbacks) {
     this.connect()
@@ -70,10 +74,13 @@ export class PilotBrowserWsClient {
       this.reconnectAttempts = 0
       this.cb.onConnectedChange(true)
       const vp = this.cb.getViewport()
+      const targetTabId = this.cb.getTargetTabId?.()
       this.send({
         type: 'attach',
         sessionId: this.cb.sessionId,
         tabId: this.cb.tabId,
+        ...(targetTabId ? { targetTabId } : {}),
+        ...(this.cb.followActive !== undefined ? { followActive: this.cb.followActive } : {}),
         width: vp.width,
         height: vp.height,
         dpr: vp.dpr,
@@ -124,28 +131,37 @@ export class PilotBrowserWsClient {
     const decoded = decodeScreencastFrame(buf)
     if (!decoded) return
     this.send({ type: 'frame_ack', seq: decoded.seq })
-    if (this.decodingFrame) return
+    if (this.decodingFrame) {
+      this.pendingFrame = decoded
+      return
+    }
     this.decodingFrame = true
+    let current: DecodedScreencastFrame | null = decoded
     try {
-      const mime = decoded.format === 2 ? 'image/webp' : 'image/jpeg'
-      const copy = new Uint8Array(decoded.payload.byteLength)
-      copy.set(decoded.payload)
-      const blob = new Blob([copy.buffer], { type: mime })
-      const bitmap = await createImageBitmap(blob)
-      if (this.disposed) {
-        bitmap.close()
-        return
+      while (current && !this.disposed) {
+        const mime = current.format === 2 ? 'image/webp' : 'image/jpeg'
+        const copy = new Uint8Array(current.payload.byteLength)
+        copy.set(current.payload)
+        const blob = new Blob([copy.buffer], { type: mime })
+        const bitmap = await createImageBitmap(blob)
+        if (this.disposed) {
+          bitmap.close()
+          return
+        }
+        this.cb.onFrame({
+          seq: current.seq,
+          width: current.width,
+          height: current.height,
+          bitmap,
+        })
+        current = this.pendingFrame
+        this.pendingFrame = null
       }
-      this.cb.onFrame({
-        seq: decoded.seq,
-        width: decoded.width,
-        height: decoded.height,
-        bitmap,
-      })
     } catch {
       // ignore corrupted frame
     } finally {
       this.decodingFrame = false
+      this.pendingFrame = null
     }
   }
 
@@ -234,6 +250,7 @@ export class PilotBrowserWsClient {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.pendingFrame = null
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

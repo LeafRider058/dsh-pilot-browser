@@ -245,6 +245,91 @@ try {
   assert.ok(hudPhases.includes('waiting_human'), 'expected waiting_human hud phase')
   assert.ok(frameCount > 0, 'expected screencast frames')
 
+  // 13. DSH 0.3.0 session sync: exec.agent.id + subscribe_reveal + late sidebar attach + followActive
+  const revealWs = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`)
+  const revealEvents = []
+  revealWs.on('message', (data, isBin) => {
+    if (isBin) return
+    const msg = JSON.parse(data.toString('utf8'))
+    if (msg.type === 'reveal_tab') revealEvents.push(msg)
+  })
+  await new Promise((resolve, reject) => {
+    revealWs.once('open', resolve)
+    revealWs.once('error', reject)
+  })
+  revealWs.send(JSON.stringify({ type: 'subscribe_reveal' }))
+
+  const dsh030Exec = {
+    signal: new AbortController().signal,
+    agent: { id: 'dsh-030-session', session: {} },
+  }
+  const openDef = tools.get('pilot_browser_open')
+  const clickDef = tools.get('pilot_browser_click')
+  await openDef.execute({ url: `${origin}/search` }, dsh030Exec)
+  await new Promise((r) => setTimeout(r, 120))
+  assert.equal(revealEvents.length, 1, 'expected reveal_tab on first open in conversation')
+  assert.equal(revealEvents[0].sessionId, 'dsh-030-session')
+
+  // Second open in same conversation must NOT re-emit reveal_tab
+  await openDef.execute({ url: `${origin}/detail` }, dsh030Exec)
+  await new Promise((r) => setTimeout(r, 80))
+  assert.equal(revealEvents.length, 1, 'expected reveal_tab only once per conversation')
+
+  // Late sidebar attach with a UI-generated tabId + followActive adopts AI tab and syncs live
+  const lateWs = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`)
+  lateWs.binaryType = 'arraybuffer'
+  let lateAttached = null
+  const lateNavs = []
+  const lateCursors = []
+  let lateFrames = 0
+  lateWs.on('message', (data, isBin) => {
+    if (isBin) {
+      const dec = decodeScreencastFrame(new Uint8Array(data))
+      if (dec) {
+        lateFrames += 1
+        lateWs.send(JSON.stringify({ type: 'frame_ack', seq: dec.seq }))
+      }
+      return
+    }
+    const msg = JSON.parse(data.toString('utf8'))
+    if (msg.type === 'attached') lateAttached = msg
+    if (msg.type === 'nav_state') lateNavs.push(msg.navState)
+    if (msg.type === 'cursor_event') lateCursors.push(msg.cursor)
+  })
+  await new Promise((resolve, reject) => {
+    lateWs.once('open', resolve)
+    lateWs.once('error', reject)
+  })
+  lateWs.send(JSON.stringify({
+    type: 'attach',
+    sessionId: 'dsh-030-session',
+    tabId: 'ui-generated-tab-id',
+    followActive: true,
+    width: 800,
+    height: 600,
+    dpr: 1,
+  }))
+  const lateStart = Date.now()
+  while (!lateAttached) {
+    if (Date.now() - lateStart > 10_000) throw new Error('Timed out waiting for lateWs attached')
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.equal(lateAttached.tabId, 'pilot-main', 'should adopt AI live tab')
+  assert.match(lateAttached.navState.url, /\/detail$/)
+  assert.ok(lateAttached.cursor, 'should receive initial AI cursor snapshot on attach')
+
+  // Subsequent AI navigate & click must stream live to the already-open sidebar
+  await openDef.execute({ url: `${origin}/search` }, dsh030Exec)
+  await clickDef.execute({ x: 120, y: 120 }, dsh030Exec)
+  // Open a new tab and verify followActive rebinds lateWs automatically
+  await openDef.execute({ url: `${origin}/detail`, newTab: true, tabId: 'ai-tab-2' }, dsh030Exec)
+  await new Promise((r) => setTimeout(r, 200))
+  assert.ok(lateNavs.some((n) => n.url.endsWith('/search')), 'expected live nav_state for subsequent AI navigation')
+  assert.ok(lateCursors.some((c) => c.action === 'click'), 'expected live click cursor_event')
+  assert.ok(lateFrames > 0, 'expected live screencast frames on adopted sidebar')
+
+  lateWs.close()
+  revealWs.close()
   ws.close()
   console.log(
     `[smoke-ai] ALL 11 TOOLS PASSED: cursorEvents=${cursorEvents.length}, hudEvents=${hudPhases.length}, frames=${frameCount}`,

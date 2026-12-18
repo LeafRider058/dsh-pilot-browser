@@ -16,7 +16,22 @@ export interface ClientContextLike {
     register(options: Record<string, unknown>, component: unknown): () => void
   }
   sidebarRight?: {
-    openTab?(kind: string, options?: { params?: { url?: string } }): void
+    openTab?(
+      kind: string,
+      options?: {
+        readonly params?: Record<string, unknown>
+        readonly revealIfOpened?: boolean
+        readonly preferNewPane?: boolean
+      },
+    ): void
+    focus?(tabId: string): void
+    openTabs?: {
+      getSnapshot(): readonly { readonly sessionId: string; readonly tabId: string; readonly kind: string }[]
+    }
+    mounted?: {
+      getSnapshot(): string | undefined
+      subscribe?(listener: () => void): () => void
+    }
   }
   sidebarRightTabs: {
     register(definition: Record<string, unknown>): () => void
@@ -34,6 +49,7 @@ export function apply(ctx: ClientContextLike): void {
       id: PLUGIN_ID,
       kind: TAB_KIND,
       multiple: true,
+      keepMounted: true,
       priority: 'extension',
       title: () => 'Pilot Browser',
       guide: [
@@ -92,34 +108,110 @@ export function apply(ctx: ClientContextLike): void {
       ),
     )
 
-    // Optional auto-reveal listener when running in live browser with sidebarRight.openTab
+    // Auto-reveal right sidebar once per conversation on first AI browser page open
     let disposeReveal: (() => void) | undefined
-    if (typeof WebSocket !== 'undefined' && typeof window !== 'undefined' && ctx.sidebarRight?.openTab) {
+    if (typeof WebSocket !== 'undefined' && ctx.sidebarRight?.openTab) {
       let ws: WebSocket | null = null
       let closed = false
-      try {
-        ws = new WebSocket(resolveWsUrl(WS_PATH))
-        ws.onmessage = (ev) => {
-          if (closed || typeof ev.data !== 'string') return
-          try {
-            const msg = JSON.parse(ev.data) as HostMessage
-            if (msg.type === 'reveal_tab') {
-              ctx.sidebarRight?.openTab?.(TAB_KIND, { params: { url: msg.url } })
-            }
-          } catch {
-            // ignore
-          }
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+      let backoffMs = 1000
+      const autoOpenedSessions = new Set<string>()
+      const pendingReveals = new Map<string, Extract<HostMessage, { type: 'reveal_tab' }>>()
+
+      const tryReveal = (msg: Extract<HostMessage, { type: 'reveal_tab' }>): void => {
+        if (closed || autoOpenedSessions.has(msg.sessionId)) return
+        const mounted = ctx.sidebarRight?.mounted?.getSnapshot?.()
+        if (
+          typeof mounted === 'string' &&
+          mounted.length > 0 &&
+          msg.sessionId !== 'default' &&
+          mounted !== msg.sessionId
+        ) {
+          pendingReveals.set(msg.sessionId, msg)
+          return
         }
-      } catch {
-        // ignore in restricted environments
+
+        autoOpenedSessions.add(msg.sessionId)
+        pendingReveals.delete(msg.sessionId)
+
+        const existing = ctx.sidebarRight?.openTabs?.getSnapshot?.().find(
+          (t) => t.sessionId === msg.sessionId && t.kind === TAB_KIND,
+        )
+        if (existing && typeof ctx.sidebarRight?.focus === 'function') {
+          ctx.sidebarRight.focus(existing.tabId)
+          return
+        }
+
+        ctx.sidebarRight?.openTab?.(TAB_KIND, {
+          params: {
+            tabId: msg.tabId,
+            ...(msg.url ? { url: msg.url } : {}),
+          },
+          revealIfOpened: true,
+        })
       }
+
+      const unsubMounted = ctx.sidebarRight?.mounted?.subscribe?.(() => {
+        const current = ctx.sidebarRight?.mounted?.getSnapshot?.()
+        if (!current) return
+        const queued = pendingReveals.get(current)
+        if (queued) tryReveal(queued)
+      })
+
+      const connectReveal = (): void => {
+        if (closed) return
+        try {
+          const socket = new WebSocket(resolveWsUrl(WS_PATH))
+          ws = socket
+          socket.onopen = () => {
+            if (closed || ws !== socket) return
+            backoffMs = 1000
+            socket.send(JSON.stringify({ type: 'subscribe_reveal' }))
+          }
+          socket.onmessage = (ev) => {
+            if (closed || typeof ev.data !== 'string') return
+            try {
+              const msg = JSON.parse(ev.data) as HostMessage
+              if (msg.type === 'reveal_tab') {
+                tryReveal(msg)
+              }
+            } catch {
+              // ignore
+            }
+          }
+          socket.onclose = () => {
+            if (ws === socket) ws = null
+            if (closed || reconnectTimer !== null) return
+            const delay = backoffMs
+            backoffMs = Math.min(8000, Math.round(backoffMs * 1.6))
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null
+              connectReveal()
+            }, delay)
+          }
+          socket.onerror = () => {
+            // onclose handles reconnect
+          }
+        } catch {
+          // ignore in restricted environments
+        }
+      }
+
+      connectReveal()
+
       disposeReveal = () => {
         closed = true
+        unsubMounted?.()
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
         try {
           ws?.close()
         } catch {
           // ignore
         }
+        ws = null
       }
     }
 

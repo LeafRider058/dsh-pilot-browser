@@ -127,6 +127,8 @@ export type ClientMessage =
       readonly type: 'attach'
       readonly sessionId: string
       readonly tabId: string
+      readonly targetTabId?: string
+      readonly followActive?: boolean
       readonly width?: number
       readonly height?: number
       readonly dpr?: number
@@ -162,6 +164,7 @@ export type ClientMessage =
   | { readonly type: 'insert_text'; readonly text: string }
   | { readonly type: 'set_control_mode'; readonly mode: ControlMode }
   | { readonly type: 'subscribe_session'; readonly sessionId: string }
+  | { readonly type: 'subscribe_reveal' }
   | { readonly type: 'takeover' }
   | { readonly type: 'resume_ai'; readonly note?: string }
   | { readonly type: 'close_tab' }
@@ -173,6 +176,7 @@ export type HostMessage =
       readonly tabId: string
       readonly navState: TabNavState
       readonly hud: HudState
+      readonly cursor?: CursorEventPayload
       readonly browser: BrowserDetectResult
       readonly actionLog?: readonly ActionLogEntry[]
       readonly settings?: PilotBrowserSettings

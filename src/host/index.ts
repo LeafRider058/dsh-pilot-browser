@@ -92,8 +92,23 @@ export function apply(ctx: HostContextLike): void {
   const allowedOrigins = parseExtraOrigins(process.env.DSH_PILOT_BROWSER_ALLOWED_ORIGINS)
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD })
   const alive = new WeakMap<WebSocket, boolean>()
-  const tabSockets = new Map<string, WebSocket>()
   const sessionSubscribers = new Map<string, Set<WebSocket>>()
+  const revealSubscribers = new Set<WebSocket>()
+  const pendingReveals = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url?: string }>()
+  const followActiveBySession = new Map<string, Set<{ readonly ws: WebSocket; readonly rebind: (tab: ManagedTab) => void }>>()
+  const activeTabViewers = new Map<string, Set<WebSocket>>()
+  const viewerVisibility = new WeakMap<WebSocket, boolean>()
+  const viewerClientTabIds = new WeakMap<WebSocket, string>()
+
+  const syncTabVisibility = async (tab: ManagedTab): Promise<void> => {
+    const viewers = activeTabViewers.get(tab.key)
+    if (!viewers || viewers.size === 0) {
+      await tab.screencast.setVisible(true)
+      return
+    }
+    const anyVisible = [...viewers].some((sock) => viewerVisibility.get(sock) !== false)
+    await tab.screencast.setVisible(anyVisible)
+  }
 
   const disposeSettingsSub = settingsStore.subscribe((next, prev) => {
     void manager.applySettings(next, prev)
@@ -113,10 +128,23 @@ export function apply(ctx: HostContextLike): void {
   })
 
   manager.onRevealTab = (sessionId, tabId, url) => {
+    pendingReveals.set(sessionId, { sessionId, tabId, url })
+    const targets = new Set<WebSocket>(revealSubscribers)
     const subs = sessionSubscribers.get(sessionId)
-    if (!subs) return
-    for (const sock of subs) {
-      sendJson(sock, { type: 'reveal_tab', sessionId, tabId, ...(url ? { url } : {}) })
+    if (subs) {
+      for (const sock of subs) targets.add(sock)
+    }
+    const payload: HostMessage = { type: 'reveal_tab', sessionId, tabId, ...(url ? { url } : {}) }
+    for (const sock of targets) {
+      sendJson(sock, payload)
+    }
+  }
+
+  manager.onActiveTabChanged = (sessionId, tab) => {
+    const followers = followActiveBySession.get(sessionId)
+    if (!followers) return
+    for (const entry of [...followers]) {
+      entry.rebind(tab)
     }
   }
 
@@ -138,7 +166,19 @@ export function apply(ctx: HostContextLike): void {
     })
 
     let boundTab: ManagedTab | null = null
+    let disposeTabListener: (() => void) | null = null
     let subscribedSession: string | null = null
+    let followEntry: { sessionId: string; entry: { readonly ws: WebSocket; readonly rebind: (tab: ManagedTab) => void } } | null = null
+
+    const unregisterFollow = (): void => {
+      if (!followEntry) return
+      const set = followActiveBySession.get(followEntry.sessionId)
+      if (set) {
+        set.delete(followEntry.entry)
+        if (set.size === 0) followActiveBySession.delete(followEntry.sessionId)
+      }
+      followEntry = null
+    }
 
     const unsubscribeSession = (): void => {
       if (!subscribedSession) return
@@ -151,43 +191,69 @@ export function apply(ctx: HostContextLike): void {
     }
 
     const detachCurrent = (): void => {
-      if (!boundTab) return
-      const currentOwner = tabSockets.get(boundTab.key)
-      if (currentOwner === ws) {
-        tabSockets.delete(boundTab.key)
-        boundTab.onFrame = undefined
-        boundTab.onNavState = undefined
-        boundTab.onHudState = undefined
-        boundTab.onCursorEvent = undefined
-        boundTab.onActionLog = undefined
+      disposeTabListener?.()
+      disposeTabListener = null
+      const prevTab = boundTab
+      if (prevTab) {
+        const viewers = activeTabViewers.get(prevTab.key)
+        if (viewers) {
+          viewers.delete(ws)
+          if (viewers.size === 0) activeTabViewers.delete(prevTab.key)
+        }
       }
       boundTab = null
+      if (prevTab && !prevTab.page.isClosed()) {
+        void syncTabVisibility(prevTab)
+      }
     }
 
     const bindToTab = (tab: ManagedTab): void => {
-      const prevSocket = tabSockets.get(tab.key)
-      if (prevSocket && prevSocket !== ws) {
-        tabSockets.delete(tab.key)
-      }
-      tabSockets.set(tab.key, ws)
+      if (boundTab?.key === tab.key && disposeTabListener) return
+      detachCurrent()
       boundTab = tab
-      tab.onFrame = (frame) => {
-        if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 4 * 1024 * 1024) {
-          ws.send(frame, { binary: true })
-        }
+      let viewers = activeTabViewers.get(tab.key)
+      if (!viewers) {
+        viewers = new Set()
+        activeTabViewers.set(tab.key, viewers)
       }
-      tab.onNavState = (navState) => {
-        sendJson(ws, { type: 'nav_state', navState })
-      }
-      tab.onHudState = (hud) => {
-        sendJson(ws, { type: 'hud_state', hud })
-      }
-      tab.onCursorEvent = (cursor) => {
-        sendJson(ws, { type: 'cursor_event', cursor })
-      }
-      tab.onActionLog = (entries) => {
-        sendJson(ws, { type: 'action_log', entries })
-      }
+      viewers.add(ws)
+      tab.screencast.resetBackpressure()
+      disposeTabListener = manager.addTabListener(tab, {
+        onFrame: (frame) => {
+          if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 4 * 1024 * 1024) {
+            ws.send(frame, { binary: true })
+          }
+        },
+        onNavState: (navState) => {
+          sendJson(ws, { type: 'nav_state', navState })
+        },
+        onHudState: (hud) => {
+          sendJson(ws, { type: 'hud_state', hud })
+        },
+        onCursorEvent: (cursor) => {
+          sendJson(ws, { type: 'cursor_event', cursor })
+        },
+        onActionLog: (entries) => {
+          sendJson(ws, { type: 'action_log', entries })
+        },
+      })
+    }
+
+    const rebindToActiveTab = (tab: ManagedTab): void => {
+      if (boundTab?.key === tab.key) return
+      bindToTab(tab)
+      sendJson(ws, {
+        type: 'attached',
+        sessionId: tab.sessionId,
+        tabId: tab.tabId,
+        navState: tab.navState,
+        hud: tab.hud,
+        ...(tab.lastCursor ? { cursor: tab.lastCursor } : {}),
+        browser: manager.detectBrowser(),
+        actionLog: tab.actionLog,
+        settings: settingsStore.get(),
+      })
+      void syncTabVisibility(tab).then(() => tab.screencast.captureSnapshotFrame())
     }
 
     ws.on('message', (raw, isBinary) => {
@@ -214,29 +280,75 @@ export function apply(ctx: HostContextLike): void {
             return
           }
 
+          if (msg.type === 'subscribe_reveal') {
+            revealSubscribers.add(ws)
+            for (const [sid, pending] of [...pendingReveals.entries()]) {
+              const pendingTab = manager.getTab(sid, pending.tabId)
+              if (!pendingTab || pendingTab.page.isClosed()) {
+                pendingReveals.delete(sid)
+                continue
+              }
+              if (!manager.hasTabListeners(pendingTab)) {
+                sendJson(ws, {
+                  type: 'reveal_tab',
+                  sessionId: pending.sessionId,
+                  tabId: pending.tabId,
+                  ...(pending.url ? { url: pending.url } : {}),
+                })
+              }
+            }
+            return
+          }
+
           if (msg.type === 'attach') {
             detachCurrent()
-            const tab = await manager.ensureTab(msg.sessionId, msg.tabId, {
-              width: msg.width,
-              height: msg.height,
-              dpr: msg.dpr,
+            unregisterFollow()
+            pendingReveals.delete(msg.sessionId)
+            viewerClientTabIds.set(ws, msg.tabId)
+            if (viewerVisibility.get(ws) === undefined) {
+              viewerVisibility.set(ws, true)
+            }
+            const { tab, adopted } = await manager.attachTabForClient(msg.sessionId, msg.tabId, {
+              targetTabId: msg.targetTabId,
+              followActive: msg.followActive,
+              viewport: {
+                width: msg.width,
+                height: msg.height,
+                dpr: msg.dpr,
+              },
+              isTabOccupied: (tabKey) => {
+                const viewers = activeTabViewers.get(tabKey)
+                if (!viewers || viewers.size === 0) return false
+                return [...viewers].some((sock) => sock !== ws && viewerClientTabIds.get(sock) !== msg.tabId)
+              },
             })
             bindToTab(tab)
+            if (msg.followActive !== false) {
+              const entry = { ws, rebind: rebindToActiveTab }
+              let set = followActiveBySession.get(msg.sessionId)
+              if (!set) {
+                set = new Set()
+                followActiveBySession.set(msg.sessionId, set)
+              }
+              set.add(entry)
+              followEntry = { sessionId: msg.sessionId, entry }
+            }
             sendJson(ws, {
               type: 'attached',
               sessionId: msg.sessionId,
-              tabId: msg.tabId,
+              tabId: tab.tabId,
               navState: tab.navState,
               hud: tab.hud,
+              ...(tab.lastCursor ? { cursor: tab.lastCursor } : {}),
               browser: manager.detectBrowser(),
               actionLog: tab.actionLog,
               settings: settingsStore.get(),
             })
             const targetUrl = msg.initialUrl || (!tab.navState.url ? settingsStore.get().homepage : '')
-            if (targetUrl && !tab.navState.url) {
+            if (!adopted && targetUrl && !tab.navState.url) {
               await manager.navigate(tab, targetUrl)
             } else {
-              await tab.screencast.setVisible(true)
+              await syncTabVisibility(tab)
               await tab.screencast.captureSnapshotFrame()
             }
             return
@@ -265,7 +377,8 @@ export function apply(ctx: HostContextLike): void {
               await manager.resize(tab, msg.width, msg.height, msg.dpr)
               break
             case 'visibility':
-              await tab.screencast.setVisible(msg.visible)
+              viewerVisibility.set(ws, msg.visible)
+              await syncTabVisibility(tab)
               break
             case 'frame_ack':
               tab.screencast.ack(msg.seq)
@@ -306,10 +419,14 @@ export function apply(ctx: HostContextLike): void {
     })
 
     ws.on('close', () => {
+      revealSubscribers.delete(ws)
+      unregisterFollow()
       unsubscribeSession()
       detachCurrent()
     })
     ws.on('error', () => {
+      revealSubscribers.delete(ws)
+      unregisterFollow()
       unsubscribeSession()
       detachCurrent()
     })
@@ -328,7 +445,7 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        version: '0.1.1',
+        version: '0.1.2',
         phase: 4,
         toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
@@ -463,6 +580,10 @@ export function apply(ctx: HostContextLike): void {
     disposeTools?.()
     disposeTools = null
     sessionSubscribers.clear()
+    revealSubscribers.clear()
+    pendingReveals.clear()
+    followActiveBySession.clear()
+    activeTabViewers.clear()
     disposeUpgrade()
     disposeSettingsRoute()
     disposeInstallRoute()

@@ -9,6 +9,7 @@ export interface VirtualCursorHandle {
 
 export interface VirtualCursorOverlayProps {
   readonly ref?: Ref<VirtualCursorHandle>
+  readonly aiActive?: boolean
   readonly getRemoteViewport: () => { readonly width: number; readonly height: number }
 }
 
@@ -40,27 +41,48 @@ function cubicBezierPoint(
   }
 }
 
-export function VirtualCursorOverlay({ ref, getRemoteViewport }: VirtualCursorOverlayProps): ReactNode {
+export function VirtualCursorOverlay({ ref, aiActive = false, getRemoteViewport }: VirtualCursorOverlayProps): ReactNode {
   const [visible, setVisible] = useState(false)
   const [posPct, setPosPct] = useState<{ x: number; y: number }>({ x: 50, y: 50 })
   const [badge, setBadge] = useState<string | undefined>(undefined)
   const [focusBBox, setFocusBBox] = useState<ElementBBox | undefined>(undefined)
   const [ripples, setRipples] = useState<RippleEntry[]>([])
+  const [clickPulseSeq, setClickPulseSeq] = useState(0)
 
   const posRef = useRef<{ x: number; y: number }>({ x: 400, y: 360 })
+  const aiActiveRef = useRef(aiActive)
+  aiActiveRef.current = aiActive
   const animRef = useRef<number | null>(null)
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rippleIdRef = useRef(0)
 
+  const clearHideTimer = (): void => {
+    if (hideTimerRef.current !== null) {
+      clearTimeout(hideTimerRef.current)
+      hideTimerRef.current = null
+    }
+  }
+
   const scheduleAutoHide = (): void => {
-    if (hideTimerRef.current !== null) clearTimeout(hideTimerRef.current)
+    clearHideTimer()
+    if (aiActiveRef.current) return
     hideTimerRef.current = setTimeout(() => {
       hideTimerRef.current = null
       setVisible(false)
       setBadge(undefined)
-    }, 4000)
+    }, 5000)
   }
+
+  useEffect(() => {
+    if (aiActive) {
+      clearHideTimer()
+      return
+    }
+    if (visible) {
+      scheduleAutoHide()
+    }
+  }, [aiActive, visible])
 
   const toPct = (x: number, y: number): { x: number; y: number } => {
     const vp = getRemoteViewport()
@@ -101,12 +123,13 @@ export function VirtualCursorOverlay({ ref, getRemoteViewport }: VirtualCursorOv
         posRef.current = { x: cursor.x, y: cursor.y }
         const pct = toPct(cursor.x, cursor.y)
         setPosPct(pct)
+        setClickPulseSeq((s) => s + 1)
         rippleIdRef.current += 1
         const id = rippleIdRef.current
         setRipples((prev) => [...prev.slice(-4), { id, xPct: pct.x, yPct: pct.y }])
         setTimeout(() => {
           setRipples((prev) => prev.filter((r) => r.id !== id))
-        }, 550)
+        }, 680)
         return
       }
 
@@ -176,26 +199,37 @@ export function VirtualCursorOverlay({ ref, getRemoteViewport }: VirtualCursorOv
       {ripples.map((r) => (
         <div
           key={r.id}
-          className="dpb-click-ripple"
+          className="dpb-click-burst"
           style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
-        />
+        >
+          <span className="dpb-click-ring dpb-click-ring-1" />
+          <span className="dpb-click-ring dpb-click-ring-2" />
+          <span className="dpb-click-dot" />
+        </div>
       ))}
 
-      {visible && (
+      {(visible || aiActive) && (
         <div
           className="dpb-cursor-pointer"
           style={{ left: `${posPct.x}%`, top: `${posPct.y}%` }}
         >
-          <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
+          <svg
+            key={clickPulseSeq}
+            className={clickPulseSeq > 0 ? 'dpb-cursor-svg dpb-cursor-press' : 'dpb-cursor-svg'}
+            width="22"
+            height="24"
+            viewBox="0 0 22 24"
+            fill="none"
+          >
             <path
-              d="M2.5 1.8L17.2 10.6L10.3 12.4L7.2 19.2L2.5 1.8Z"
-              fill="#60a5fa"
-              stroke="#0f172a"
-              strokeWidth="1.6"
+              d="M3 2.2L18.8 11.4L11.4 13.3L8.2 20.6L3 2.2Z"
+              fill="#38bdf8"
+              stroke="#ffffff"
+              strokeWidth="1.8"
               strokeLinejoin="round"
             />
           </svg>
-          {badge && <span className="dpb-cursor-badge">{badge}</span>}
+          <span className="dpb-cursor-badge">{badge ? `AI · ${badge}` : 'AI'}</span>
         </div>
       )}
     </div>

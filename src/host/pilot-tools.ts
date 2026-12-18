@@ -8,7 +8,9 @@ import { aiClick, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './
 
 export interface ToolRunContextLike {
   readonly signal?: AbortSignal
+  readonly sessionId?: string
   readonly agent?: {
+    readonly id?: string
     readonly sessionId?: string
     readonly session?: { readonly id?: string }
   }
@@ -49,8 +51,19 @@ export const PILOT_TOOL_NAMES = [
   'pilot_browser_request_human',
 ] as const
 
-function resolveSessionId(exec: ToolRunContextLike | undefined): string {
-  return exec?.agent?.session?.id || exec?.agent?.sessionId || 'default'
+export function resolveSessionId(exec: ToolRunContextLike | undefined): string {
+  const candidates = [
+    exec?.agent?.sessionId,
+    exec?.agent?.id,
+    exec?.agent?.session?.id,
+    exec?.sessionId,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim()
+    }
+  }
+  return 'default'
 }
 
 async function resolveTargetPoint(
@@ -130,10 +143,24 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, targetTabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
-      if (manager.getSettings().autoRevealSidebar) {
-        manager.notifyRevealTab(sessionId, tab.tabId, a.url)
-      }
+      manager.setHud(tab, 'navigating', `正在打开 ${a.url}…`, 'ai')
+      manager.emitCursor(tab, {
+        action: 'move',
+        x: Math.round(tab.viewport.width / 2),
+        y: Math.round(tab.viewport.height / 2),
+        label: 'AI 正在打开网页…',
+        durationMs: 180,
+      })
+      manager.revealTabOnce(sessionId, tab.tabId, a.url)
       await manager.navigate(tab, a.url, exec.signal)
+      manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+      manager.emitCursor(tab, {
+        action: 'hover',
+        x: tab.cursorPos.x,
+        y: tab.cursorPos.y,
+        label: 'AI 已就绪',
+        durationMs: 120,
+      })
       manager.recordAction(tab, 'navigate', `打开 ${tab.navState.title || a.url}`, tab.navState.url || a.url)
       return {
         tabId: tab.tabId,
@@ -180,9 +207,18 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       manager.setHud(tab, 'observing', '正在观察页面结构…', 'ai')
+      manager.emitCursor(tab, {
+        action: 'hover',
+        x: tab.cursorPos.x,
+        y: tab.cursorPos.y,
+        label: '正在观察页面…',
+        durationMs: 120,
+      })
       try {
         const snap = await capturePageSnapshot(tab, { maxElements: a.maxElements, signal: exec.signal })
+        void tab.screencast.captureSnapshotFrame()
         manager.recordAction(tab, 'snapshot', `观察页面结构 (${snap.elements.length} 个元素)`)
         manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
         return {
@@ -248,6 +284,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const target = await resolveTargetPoint(tab, a, exec.signal)
       await aiClick(manager, tab, {
         x: target.x,
@@ -310,6 +347,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
       await aiType(manager, tab, {
         text: a.text,
@@ -359,6 +397,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const target = await resolveTargetPoint(tab, a, exec.signal)
       await aiHover(manager, tab, {
         x: target.x,
@@ -418,6 +457,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const res = await aiScroll(manager, tab, {
         direction: a.direction ?? 'down',
         amount: a.amount,
@@ -458,6 +498,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       await aiPress(manager, tab, { key: a.key, signal: exec.signal })
       manager.recordAction(tab, 'press', `按键 ${a.key}`)
       return { pressed: a.key }
@@ -516,7 +557,10 @@ export function createPilotBrowserTools(
         const id = a.tabId || `pilot-${Date.now().toString(36)}`
         const tab = await manager.ensureTab(sessionId, id, undefined, exec.signal)
         manager.setActiveTab(sessionId, id)
-        if (a.url) await manager.navigate(tab, a.url, exec.signal)
+        if (a.url) {
+          manager.revealTabOnce(sessionId, id, a.url)
+          await manager.navigate(tab, a.url, exec.signal)
+        }
       } else if (a.action === 'switch') {
         if (!a.tabId) throw new Error('switch 操作必须提供 tabId')
         const switched = manager.setActiveTab(sessionId, a.tabId)
@@ -563,7 +607,9 @@ export function createPilotBrowserTools(
         timeoutMs?: number
         tabId?: string
       }
-      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId, exec.signal)
+      const sessionId = resolveSessionId(exec)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const timeout = Math.max(200, Math.min(30_000, a.timeoutMs ?? 10_000))
       manager.setHud(tab, 'observing', '正在等待页面响应…', 'ai')
       try {
@@ -630,7 +676,9 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '执行页面脚本检查', kind: 'other' }),
     async execute(args, exec) {
       const a = args as { expression: string; tabId?: string }
-      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId, exec.signal)
+      const sessionId = resolveSessionId(exec)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
       const value = await raceWithSignal(
         tab.page.evaluate((expr) => {
           // eslint-disable-next-line no-eval
@@ -638,6 +686,7 @@ export function createPilotBrowserTools(
         }, a.expression),
         exec.signal,
       )
+      void tab.screencast.captureSnapshotFrame()
       let json = JSON.stringify(value ?? null)
       if (json.length > 16_000) json = `${json.slice(0, 15_999)}…`
       return { resultJson: json }
@@ -683,6 +732,7 @@ export function createPilotBrowserTools(
       const sessionId = resolveSessionId(exec)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId)
+      manager.setActiveTab(sessionId, tab.tabId)
       manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
       manager.setHud(tab, 'waiting_human', `等待您接管：${a.reason}`, 'human')
       manager.recordAction(tab, 'human', '请求用户接管操作', a.reason)

@@ -7,16 +7,23 @@ export interface ScreencastOptions {
   readonly cdp: CDPSession
   readonly getViewport: () => { readonly width: number; readonly height: number }
   readonly getQuality?: () => number
+  readonly hasSubscribers?: () => boolean
+  readonly isActive?: () => boolean
   readonly onFrame: (encodedFrame: Uint8Array) => void
 }
 
 const MAX_IN_FLIGHT = 2
 const ACK_TIMEOUT_MS = 500
+const DEFERRED_FLUSH_MS = 180
+const WATCHDOG_INTERVAL_MS = 1000
+const ACTIVE_STALL_MS = 900
 
 export class ScreencastController {
   private readonly cdp: CDPSession
   private readonly getViewport: () => { readonly width: number; readonly height: number }
   private readonly getQuality: () => number
+  private readonly hasSubscribers?: () => boolean
+  private readonly isActive?: () => boolean
   private readonly onFrame: (encodedFrame: Uint8Array) => void
 
   private running = false
@@ -26,6 +33,58 @@ export class ScreencastController {
   private lastAckedSeq = 0
   private lastFrameAt = 0
   private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private deferredFrame: { readonly width: number; readonly height: number; readonly payload: Buffer } | null = null
+  private deferredTimer: ReturnType<typeof setTimeout> | null = null
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null
+  private capturingSnapshot = false
+  private snapshotQueued = false
+
+  private clearDeferred(): void {
+    this.deferredFrame = null
+    if (this.deferredTimer !== null) {
+      clearTimeout(this.deferredTimer)
+      this.deferredTimer = null
+    }
+  }
+
+  private flushDeferredFrame(): void {
+    if (this.disposed || !this.visible || !this.deferredFrame) return
+    if (this.hasSubscribers && !this.hasSubscribers()) {
+      this.clearDeferred()
+      return
+    }
+    const frame = this.deferredFrame
+    this.clearDeferred()
+    this.seq += 1
+    this.lastFrameAt = Date.now()
+    this.onFrame(encodeScreencastFrame(FRAME_FORMAT_JPEG, this.seq, frame.width, frame.height, frame.payload))
+  }
+
+  private ensureWatchdog(): void {
+    if (this.disposed || !this.visible || this.watchdogTimer !== null) return
+    this.watchdogTimer = setInterval(() => {
+      if (this.disposed || !this.visible) {
+        this.stopWatchdog()
+        return
+      }
+      if (this.hasSubscribers && !this.hasSubscribers()) return
+      if (!this.running) {
+        void this.start()
+        return
+      }
+      if (this.isActive?.() && Date.now() - this.lastFrameAt >= ACTIVE_STALL_MS) {
+        void this.captureSnapshotFrame()
+      }
+    }, WATCHDOG_INTERVAL_MS)
+    this.watchdogTimer.unref?.()
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer)
+      this.watchdogTimer = null
+    }
+  }
 
   private readonly handleScreencastFrame = async (params: {
     data: string
@@ -39,19 +98,30 @@ export class ScreencastController {
       return
     }
     if (!this.visible || !this.running) return
+    if (this.hasSubscribers && !this.hasSubscribers()) return
 
-    // Backpressure: drop frames if client hasn't acked recent frames within safety window
-    const now = Date.now()
-    if (this.seq - this.lastAckedSeq >= MAX_IN_FLIGHT && now - this.lastFrameAt < ACK_TIMEOUT_MS) {
-      return
-    }
-
-    this.seq += 1
-    this.lastFrameAt = now
     const vp = this.getViewport()
     const width = Math.round(params.metadata?.deviceWidth ?? vp.width)
     const height = Math.round(params.metadata?.deviceHeight ?? vp.height)
     const payload = Buffer.from(params.data, 'base64')
+
+    // Backpressure: defer the latest frame instead of permanently dropping the final painted frame
+    const now = Date.now()
+    if (this.seq - this.lastAckedSeq >= MAX_IN_FLIGHT && now - this.lastFrameAt < ACK_TIMEOUT_MS) {
+      this.deferredFrame = { width, height, payload }
+      if (this.deferredTimer === null) {
+        this.deferredTimer = setTimeout(() => {
+          this.deferredTimer = null
+          this.flushDeferredFrame()
+        }, DEFERRED_FLUSH_MS)
+        this.deferredTimer.unref?.()
+      }
+      return
+    }
+
+    this.clearDeferred()
+    this.seq += 1
+    this.lastFrameAt = now
     this.onFrame(encodeScreencastFrame(FRAME_FORMAT_JPEG, this.seq, width, height, payload))
   }
 
@@ -59,12 +129,15 @@ export class ScreencastController {
     this.cdp = options.cdp
     this.getViewport = options.getViewport
     this.getQuality = options.getQuality ?? (() => 80)
+    this.hasSubscribers = options.hasSubscribers
+    this.isActive = options.isActive
     this.onFrame = options.onFrame
     this.cdp.on('Page.screencastFrame', this.handleScreencastFrame)
   }
 
   async start(): Promise<void> {
     if (this.disposed || !this.visible) return
+    this.ensureWatchdog()
     if (this.running) return
     const vp = this.getViewport()
     const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
@@ -83,6 +156,7 @@ export class ScreencastController {
   }
 
   async stop(): Promise<void> {
+    this.clearDeferred()
     if (!this.running) return
     this.running = false
     if (this.disposed) return
@@ -94,14 +168,20 @@ export class ScreencastController {
   }
 
   async setVisible(visible: boolean): Promise<void> {
-    if (this.disposed || this.visible === visible) return
-    this.visible = visible
+    if (this.disposed) return
     if (visible) {
-      await this.start()
+      this.visible = true
+      this.ensureWatchdog()
+      if (!this.running) {
+        await this.start()
+      }
       await this.captureSnapshotFrame()
-    } else {
-      await this.stop()
+      return
     }
+    if (!this.visible) return
+    this.visible = false
+    this.stopWatchdog()
+    await this.stop()
   }
 
   scheduleRestart(): void {
@@ -115,37 +195,63 @@ export class ScreencastController {
         await this.captureSnapshotFrame()
       })()
     }, 120)
+    this.restartTimer.unref?.()
   }
 
   ack(seq: number): void {
     if (seq > this.lastAckedSeq) {
       this.lastAckedSeq = seq
     }
+    if (this.deferredFrame && this.seq - this.lastAckedSeq < MAX_IN_FLIGHT) {
+      this.flushDeferredFrame()
+    }
+  }
+
+  resetBackpressure(): void {
+    this.lastAckedSeq = this.seq
+    this.lastFrameAt = 0
+    this.clearDeferred()
   }
 
   /** Capture a single JPEG screenshot immediately so static pages never stay blank on attach/load. */
   async captureSnapshotFrame(): Promise<void> {
     if (this.disposed || !this.visible) return
+    if (this.capturingSnapshot) {
+      this.snapshotQueued = true
+      return
+    }
+    this.capturingSnapshot = true
     try {
-      const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
-      const res = await this.cdp.send('Page.captureScreenshot', {
-        format: 'jpeg',
-        quality,
-      }) as { data?: string }
-      if (!res?.data || this.disposed) return
-      this.seq += 1
-      this.lastFrameAt = Date.now()
-      const vp = this.getViewport()
-      const payload = Buffer.from(res.data, 'base64')
-      this.onFrame(encodeScreencastFrame(FRAME_FORMAT_JPEG, this.seq, vp.width, vp.height, payload))
-    } catch {
-      // page may still be navigating or closing
+      do {
+        this.snapshotQueued = false
+        if (this.disposed || !this.visible) break
+        try {
+          const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
+          const res = await this.cdp.send('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality,
+          }) as { data?: string }
+          if (!res?.data || this.disposed || !this.visible) continue
+          this.clearDeferred()
+          this.seq += 1
+          this.lastFrameAt = Date.now()
+          const vp = this.getViewport()
+          const payload = Buffer.from(res.data, 'base64')
+          this.onFrame(encodeScreencastFrame(FRAME_FORMAT_JPEG, this.seq, vp.width, vp.height, payload))
+        } catch {
+          // page may still be navigating or closing
+        }
+      } while (this.snapshotQueued && !this.disposed && this.visible)
+    } finally {
+      this.capturingSnapshot = false
     }
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.stopWatchdog()
+    this.clearDeferred()
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
