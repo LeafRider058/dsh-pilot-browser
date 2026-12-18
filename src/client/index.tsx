@@ -2,7 +2,7 @@
 
 import { PilotBrowserBody, type PilotBrowserBodyProps } from './components/PilotBrowserBody.tsx'
 import { PilotBrowserTitle, type PilotBrowserTitleProps } from './components/PilotBrowserTitle.tsx'
-import { PLUGIN_ID, TAB_KIND } from '../shared/protocol.ts'
+import { PLUGIN_ID, TAB_KIND, WS_PATH, type HostMessage } from '../shared/protocol.ts'
 
 export const name = PLUGIN_ID
 export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs']
@@ -11,6 +11,9 @@ export interface ClientContextLike {
   slots: {
     inject(slotName: string, factory: () => () => void): () => void
     register(options: Record<string, unknown>, component: unknown): () => void
+  }
+  sidebarRight?: {
+    openTab?(kind: string, options?: { params?: { url?: string } }): void
   }
   sidebarRightTabs: {
     register(definition: Record<string, unknown>): () => void
@@ -57,7 +60,40 @@ export function apply(ctx: ClientContextLike): void {
       ),
     )
 
+    // Optional auto-reveal listener when running in live browser with sidebarRight.openTab
+    let disposeReveal: (() => void) | undefined
+    if (typeof WebSocket !== 'undefined' && typeof window !== 'undefined' && ctx.sidebarRight?.openTab) {
+      let ws: WebSocket | null = null
+      let closed = false
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      try {
+        ws = new WebSocket(`${proto}//${window.location.host}${WS_PATH}`)
+        ws.onmessage = (ev) => {
+          if (closed || typeof ev.data !== 'string') return
+          try {
+            const msg = JSON.parse(ev.data) as HostMessage
+            if (msg.type === 'reveal_tab') {
+              ctx.sidebarRight?.openTab?.(TAB_KIND, { params: { url: msg.url } })
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore in restricted environments
+      }
+      disposeReveal = () => {
+        closed = true
+        try {
+          ws?.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     return () => {
+      disposeReveal?.()
       disposeTitle()
       disposeBody()
       disposeTabType()

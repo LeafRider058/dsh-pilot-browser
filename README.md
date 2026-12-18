@@ -1,6 +1,6 @@
 # dsh-pilot-browser
 
-> ![Status](https://img.shields.io/badge/status-Phase%202%20Complete-brightgreen)
+> ![Status](https://img.shields.io/badge/status-Phase%203%20Complete-brightgreen)
 > ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 > ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1-purple)
 
@@ -18,7 +18,7 @@
 
 ---
 
-## 本地开发与试用（Phase 2）
+## 本地开发与试用（Phase 3）
 
 ```bash
 git clone https://github.com/LeafRider058/dsh-pilot-browser.git
@@ -38,6 +38,7 @@ npm run build          # 构建 Host (lib/index.js) 与 Client (lib/client.js)
 npm test               # 协议、URL 校验、浏览器探测、DSH 模块加载器与工具注册单测
 npm run smoke:browser  # 启动真实 Chrome/Edge 验证 CDP 画面串流、鼠标点击、中文输入与前进/后退
 npm run smoke:ai       # 启动真实 Chrome 验证 11 个 AI 工具、ARIA 快照、虚拟鼠标与状态 HUD
+npm run smoke:hud      # 验证 AgentStatusTracker、深度思考状态、动作轨迹与人机接管/交回闭环
 ```
 
 ### 已实现的 AI 浏览器工具（11 个）
@@ -58,7 +59,7 @@ dsh plugin --profile desktop add dsh-pilot-browser
 - [x] **Phase 0**：GitHub 仓库初始化与架构设计计划书定稿
 - [x] **Phase 1**：Cordis 双半身插件脚手架、本机 Chrome/Edge 自动探测、`BrowserSessionManager`、CDP Screencast 实时串流、Canvas 交互画布（地址栏、前进/后退/刷新、鼠标滚轮与中文 IME 透传）
 - [x] **Phase 2**：11 个 `pilot_browser_*` AI 工具集、ARIA + Ref 混合快照、60fps 贝塞尔独立虚拟鼠标与点击涟漪
-- [ ] **Phase 3**：`AgentStatusTracker`、流光呼吸边框、磨砂玻璃状态胶囊（“正在深度思考…”等）、迷你动作轨迹与人机无缝接管闭环
+- [x] **Phase 3**：`AgentStatusTracker`、流光呼吸边框、磨砂玻璃状态胶囊（“正在深度思考…”等）、迷你动作轨迹与人机无缝接管闭环
 - [ ] **Phase 4**：Chromium 缺失一键下载兜底、GitHub Actions CI/CD 自动发版至 npm 官方源
 
 详细架构与设计细节请参阅：[插件设计计划书 (`docs/DESIGN_PLAN.md`)](docs/DESIGN_PLAN.md)

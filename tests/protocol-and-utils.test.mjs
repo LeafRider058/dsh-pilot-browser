@@ -13,6 +13,7 @@ import {
 import { normalizeAddressInput, extractHostLabel } from '../src/host/url-utils.ts'
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
 import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
+import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { apply as applyHost } from '../lib/index.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -197,4 +198,55 @@ test('host apply registers all 11 pilot_browser_* tools and disposes cleanly', a
     await cleanup()
   }
   assert.equal(registeredTools.size, 0)
+})
+
+test('AgentStatusTracker translates agent lifecycle & thinking stream into HUD states', () => {
+  const hudHistory = []
+  const fakeTab = {
+    sessionId: 's1',
+    tabId: 't1',
+    pausedByUser: false,
+    cursorPos: { x: 100, y: 100 },
+    resumeWaiters: new Set(),
+    hud: { phase: 'idle', label: '就绪', controlMode: 'human' },
+  }
+  const fakeManager = {
+    getSessionTabs: (sid) => (sid === 's1' ? [fakeTab] : []),
+    setHud: (_tab, phase, label, controlMode, detail) => {
+      fakeTab.hud = { phase, label, controlMode, ...(detail ? { detail } : {}) }
+      hudHistory.push(fakeTab.hud)
+    },
+    emitCursor: () => {},
+    closeSession: async () => {},
+  }
+
+  const listeners = new Map()
+  const bus = {
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
+    },
+  }
+
+  const tracker = new AgentStatusTracker(fakeManager)
+  const dispose = tracker.attach(bus)
+
+  const agent = { id: 's1', session: { id: 's1' } }
+  listeners.get('agent/created')({ agent })
+  listeners.get('agent/status')({ agent, status: 'running' })
+  assert.equal(fakeTab.hud.phase, 'thinking')
+  assert.match(fakeTab.hud.label, /正在深度思考/)
+
+  listeners.get('agent/assistant-stream')({
+    agent,
+    frame: { kind: 'chunk', chunk: { type: 'thinking_delta', thinking: '正在分析搜索输入框位置' } },
+  })
+  assert.equal(fakeTab.hud.phase, 'thinking')
+  assert.match(fakeTab.hud.detail || '', /正在分析搜索输入框位置/)
+
+  listeners.get('agent/status')({ agent, status: 'idle' })
+  assert.equal(fakeTab.hud.phase, 'idle')
+
+  dispose()
+  assert.ok(hudHistory.length >= 3)
 })

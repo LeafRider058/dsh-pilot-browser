@@ -126,19 +126,42 @@ const CSS_TEXT = `
 }
 
 .dpb-viewport-wrap[data-phase="navigating"] {
-  box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.55);
+  box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.6);
+}
+
+.dpb-viewport-wrap[data-phase="thinking"] {
+  animation: dpb-glow-thinking 2.2s infinite ease-in-out;
 }
 
 .dpb-viewport-wrap[data-phase="observing"] {
-  box-shadow: inset 0 0 0 1.5px rgba(167, 139, 250, 0.65);
+  box-shadow: inset 0 0 0 1.5px rgba(167, 139, 250, 0.7), inset 0 0 18px rgba(167, 139, 250, 0.14);
 }
 
 .dpb-viewport-wrap[data-phase="acting"] {
-  box-shadow: inset 0 0 0 1.5px rgba(56, 189, 248, 0.72), inset 0 0 22px rgba(56, 189, 248, 0.12);
+  animation: dpb-glow-acting 1.4s infinite ease-in-out;
 }
 
 .dpb-viewport-wrap[data-phase="waiting_human"] {
-  box-shadow: inset 0 0 0 2px rgba(245, 158, 11, 0.8), inset 0 0 24px rgba(245, 158, 11, 0.14);
+  animation: dpb-glow-human 1.5s infinite ease-in-out;
+}
+
+.dpb-viewport-wrap[data-phase="paused_by_user"] {
+  box-shadow: inset 0 0 0 2px rgba(59, 130, 246, 0.8), inset 0 0 20px rgba(59, 130, 246, 0.14);
+}
+
+@keyframes dpb-glow-thinking {
+  0%, 100% { box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.55), inset 0 0 16px rgba(96, 165, 250, 0.12); }
+  50% { box-shadow: inset 0 0 0 2px rgba(167, 139, 250, 0.85), inset 0 0 28px rgba(139, 92, 246, 0.22); }
+}
+
+@keyframes dpb-glow-acting {
+  0%, 100% { box-shadow: inset 0 0 0 1.5px rgba(56, 189, 248, 0.65), inset 0 0 18px rgba(56, 189, 248, 0.12); }
+  50% { box-shadow: inset 0 0 0 2px rgba(56, 189, 248, 0.95), inset 0 0 28px rgba(56, 189, 248, 0.24); }
+}
+
+@keyframes dpb-glow-human {
+  0%, 100% { box-shadow: inset 0 0 0 2px rgba(245, 158, 11, 0.72), inset 0 0 18px rgba(245, 158, 11, 0.12); }
+  50% { box-shadow: inset 0 0 0 2.5px rgba(251, 191, 36, 0.98), inset 0 0 30px rgba(245, 158, 11, 0.25); }
 }
 
 .dpb-cursor-layer {
@@ -274,28 +297,182 @@ const CSS_TEXT = `
   flex-shrink: 0;
 }
 
-.dpb-hud-pill {
+.dpb-hud-container {
   position: absolute;
   left: 50%;
   bottom: 12px;
   transform: translateX(-50%);
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 5px 12px;
+  max-width: calc(100% - 24px);
+  z-index: 6;
+  pointer-events: none;
+}
+
+.dpb-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 5px 12px;
   border-radius: 999px;
-  background: rgba(18, 22, 30, 0.78);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 22, 30, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   color: #e5e9f0;
   font-size: 11.5px;
-  pointer-events: none;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-  max-width: calc(100% - 24px);
+  pointer-events: auto;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  max-width: 100%;
   white-space: nowrap;
+}
+
+.dpb-hud-label {
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.dpb-hud-detail {
+  color: #94a3b8;
+  font-size: 11px;
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.dpb-hud-action-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.dpb-hud-action-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.dpb-hud-btn-takeover {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.dpb-hud-btn-resume {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(96, 165, 250, 0.65);
+  color: #bfdbfe;
+  font-weight: 500;
+}
+
+.dpb-hud-btn-resume:hover {
+  background: rgba(59, 130, 246, 0.42);
+}
+
+.dpb-timeline-drawer {
+  width: min(360px, calc(100vw - 48px));
+  border-radius: 10px;
+  background: rgba(16, 20, 28, 0.92);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  padding: 8px 10px;
+  pointer-events: auto;
+  font-size: 11.5px;
+}
+
+.dpb-timeline-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.dpb-timeline-close {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.dpb-timeline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.dpb-timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #e2e8f0;
+}
+
+.dpb-timeline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #60a5fa;
+  flex-shrink: 0;
+}
+
+.dpb-timeline-dot[data-kind="human"] {
+  background: #f59e0b;
+}
+
+.dpb-timeline-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dpb-timeline-detail {
+  color: #94a3b8;
+}
+
+.dpb-timeline-time {
+  color: #64748b;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+.dpb-timeline-empty {
+  color: #64748b;
+  text-align: center;
+  padding: 8px 0;
+}
+
+.dpb-mode-pill {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dpb-mode-pill[data-mode="ai"] {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.dpb-mode-pill[data-paused="true"] {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
 }
 
 .dpb-hud-dot {
@@ -308,6 +485,15 @@ const CSS_TEXT = `
 
 .dpb-hud-pill[data-phase="idle"] .dpb-hud-dot {
   background: #34d399;
+}
+
+.dpb-hud-pill[data-phase="thinking"] .dpb-hud-dot {
+  background: #a78bfa;
+  animation: dpb-pulse 1s infinite ease-in-out;
+}
+
+.dpb-hud-pill[data-phase="paused_by_user"] .dpb-hud-dot {
+  background: #3b82f6;
 }
 
 .dpb-hud-pill[data-phase="navigating"] .dpb-hud-dot {

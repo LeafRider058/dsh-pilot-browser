@@ -93,6 +93,7 @@
     "test": "node --test tests/*.test.mjs",
     "smoke:browser": "node tests/smoke-browser.mjs",
     "smoke:ai": "node tests/smoke-ai-tools.mjs",
+    "smoke:hud": "node tests/smoke-phase3-hud.mjs",
     "prepack": "npm run build"
   }
 }

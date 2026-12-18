@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { STATUS_PATH, WS_PATH, type ClientMessage, type HostMessage } from '../shared/protocol.ts'
+import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-tracker.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 import { checkLocalAccess, parseExtraOrigins, refuseUpgrade } from './local-auth.ts'
@@ -26,7 +27,7 @@ export interface HostWebServerLike {
   }): () => void
 }
 
-export interface HostContextLike {
+export interface HostContextLike extends AgentEventBusLike {
   webServer: HostWebServerLike
   tools?: ToolRegistryLike
   inject?(services: string[], callback: (scope: HostContextLike) => void): () => void
@@ -44,10 +45,21 @@ function sendJson(ws: WebSocket, msg: HostMessage): void {
 
 export function apply(ctx: HostContextLike): void {
   const manager = new BrowserSessionManager()
+  const tracker = new AgentStatusTracker(manager)
+  const disposeTracker = tracker.attach(ctx)
   const allowedOrigins = parseExtraOrigins(process.env.DSH_PILOT_BROWSER_ALLOWED_ORIGINS)
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD })
   const alive = new WeakMap<WebSocket, boolean>()
   const tabSockets = new Map<string, WebSocket>()
+  const sessionSubscribers = new Map<string, Set<WebSocket>>()
+
+  manager.onRevealTab = (sessionId, tabId, url) => {
+    const subs = sessionSubscribers.get(sessionId)
+    if (!subs) return
+    for (const sock of subs) {
+      sendJson(sock, { type: 'reveal_tab', sessionId, tabId, ...(url ? { url } : {}) })
+    }
+  }
 
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {
@@ -67,6 +79,17 @@ export function apply(ctx: HostContextLike): void {
     })
 
     let boundTab: ManagedTab | null = null
+    let subscribedSession: string | null = null
+
+    const unsubscribeSession = (): void => {
+      if (!subscribedSession) return
+      const set = sessionSubscribers.get(subscribedSession)
+      if (set) {
+        set.delete(ws)
+        if (set.size === 0) sessionSubscribers.delete(subscribedSession)
+      }
+      subscribedSession = null
+    }
 
     const detachCurrent = (): void => {
       if (!boundTab) return
@@ -77,6 +100,7 @@ export function apply(ctx: HostContextLike): void {
         boundTab.onNavState = undefined
         boundTab.onHudState = undefined
         boundTab.onCursorEvent = undefined
+        boundTab.onActionLog = undefined
       }
       boundTab = null
     }
@@ -102,6 +126,9 @@ export function apply(ctx: HostContextLike): void {
       tab.onCursorEvent = (cursor) => {
         sendJson(ws, { type: 'cursor_event', cursor })
       }
+      tab.onActionLog = (entries) => {
+        sendJson(ws, { type: 'action_log', entries })
+      }
     }
 
     ws.on('message', (raw, isBinary) => {
@@ -116,6 +143,18 @@ export function apply(ctx: HostContextLike): void {
 
       void (async () => {
         try {
+          if (msg.type === 'subscribe_session') {
+            unsubscribeSession()
+            subscribedSession = msg.sessionId
+            let set = sessionSubscribers.get(msg.sessionId)
+            if (!set) {
+              set = new Set()
+              sessionSubscribers.set(msg.sessionId, set)
+            }
+            set.add(ws)
+            return
+          }
+
           if (msg.type === 'attach') {
             detachCurrent()
             const tab = await manager.ensureTab(msg.sessionId, msg.tabId, {
@@ -131,6 +170,7 @@ export function apply(ctx: HostContextLike): void {
               navState: tab.navState,
               hud: tab.hud,
               browser: manager.detectBrowser(),
+              actionLog: tab.actionLog,
             })
             if (msg.initialUrl && !tab.navState.url) {
               await manager.navigate(tab, msg.initialUrl)
@@ -186,6 +226,12 @@ export function apply(ctx: HostContextLike): void {
                 msg.mode,
               )
               break
+            case 'takeover':
+              manager.setPausedByUser(tab, true)
+              break
+            case 'resume_ai':
+              tracker.handbackToAgent(tab.sessionId, tab, msg.note)
+              break
             case 'close_tab':
               await manager.closeTab(tab.sessionId, tab.tabId)
               detachCurrent()
@@ -198,8 +244,14 @@ export function apply(ctx: HostContextLike): void {
       })()
     })
 
-    ws.on('close', detachCurrent)
-    ws.on('error', detachCurrent)
+    ws.on('close', () => {
+      unsubscribeSession()
+      detachCurrent()
+    })
+    ws.on('error', () => {
+      unsubscribeSession()
+      detachCurrent()
+    })
   })
 
   const disposeStatus = ctx.webServer.register({
@@ -215,7 +267,7 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        phase: 2,
+        phase: 3,
         toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
         runtime: manager.stats(),
@@ -247,7 +299,7 @@ export function apply(ctx: HostContextLike): void {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], (scope) => {
       if (scope.tools) {
-        disposeTools = registerPilotBrowserTools(scope.tools, manager)
+        disposeTools = registerPilotBrowserTools(scope.tools, manager, tracker)
         scope.effect(() => () => {
           disposeTools?.()
           disposeTools = null
@@ -255,13 +307,15 @@ export function apply(ctx: HostContextLike): void {
       }
     })
   } else if (ctx.tools) {
-    disposeTools = registerPilotBrowserTools(ctx.tools, manager)
+    disposeTools = registerPilotBrowserTools(ctx.tools, manager, tracker)
   }
 
   ctx.effect(() => async () => {
     clearInterval(heartbeat)
+    disposeTracker()
     disposeTools?.()
     disposeTools = null
+    sessionSubscribers.clear()
     disposeUpgrade()
     disposeStatus()
     for (const client of wss.clients) {

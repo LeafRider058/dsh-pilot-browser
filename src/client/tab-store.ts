@@ -1,10 +1,11 @@
 /** Lightweight external store shared between PilotBrowserBody and PilotBrowserTitle. */
 
-import type { BrowserDetectResult, HudState, TabNavState } from '../shared/protocol.ts'
+import type { ActionLogEntry, BrowserDetectResult, HudState, TabNavState } from '../shared/protocol.ts'
 
 export interface ClientTabSnapshot {
   readonly navState: TabNavState
   readonly hud: HudState
+  readonly actionLog: readonly ActionLogEntry[]
   readonly connected: boolean
   readonly browser?: BrowserDetectResult
   readonly hostError?: string
@@ -23,6 +24,7 @@ const DEFAULT_SNAPSHOT: ClientTabSnapshot = {
     label: '正在连接浏览器引擎…',
     controlMode: 'human',
   },
+  actionLog: [],
   connected: false,
 }
 

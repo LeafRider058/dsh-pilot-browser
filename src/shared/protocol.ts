@@ -36,6 +36,30 @@ export interface HudState {
   readonly phase: AgentBrowserPhase
   readonly label: string
   readonly controlMode: ControlMode
+  readonly detail?: string
+  readonly pausedByUser?: boolean
+}
+
+export type ActionLogKind =
+  | 'navigate'
+  | 'snapshot'
+  | 'click'
+  | 'type'
+  | 'hover'
+  | 'scroll'
+  | 'press'
+  | 'eval'
+  | 'tabs'
+  | 'wait'
+  | 'human'
+  | 'system'
+
+export interface ActionLogEntry {
+  readonly id: string
+  readonly ts: number
+  readonly kind: ActionLogKind
+  readonly text: string
+  readonly detail?: string
 }
 
 export interface ElementBBox {
@@ -101,6 +125,9 @@ export type ClientMessage =
     }
   | { readonly type: 'insert_text'; readonly text: string }
   | { readonly type: 'set_control_mode'; readonly mode: ControlMode }
+  | { readonly type: 'subscribe_session'; readonly sessionId: string }
+  | { readonly type: 'takeover' }
+  | { readonly type: 'resume_ai'; readonly note?: string }
   | { readonly type: 'close_tab' }
 
 export type HostMessage =
@@ -111,10 +138,13 @@ export type HostMessage =
       readonly navState: TabNavState
       readonly hud: HudState
       readonly browser: BrowserDetectResult
+      readonly actionLog?: readonly ActionLogEntry[]
     }
   | { readonly type: 'nav_state'; readonly navState: TabNavState }
   | { readonly type: 'hud_state'; readonly hud: HudState }
   | { readonly type: 'cursor_event'; readonly cursor: CursorEventPayload }
+  | { readonly type: 'action_log'; readonly entries: readonly ActionLogEntry[] }
+  | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
   | { readonly type: 'error'; readonly code: string; readonly message: string }
 
 /**

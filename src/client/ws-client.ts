@@ -3,6 +3,7 @@
 import {
   decodeScreencastFrame,
   WS_PATH,
+  type ActionLogEntry,
   type ClientMessage,
   type CursorEventPayload,
   type HostMessage,
@@ -21,6 +22,7 @@ export interface WsClientCallbacks {
   readonly onNavState: (msg: Extract<HostMessage, { type: 'nav_state' }>) => void
   readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
+  readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
   readonly onHostError: (message: string) => void
   readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
 }
@@ -82,6 +84,7 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'nav_state') this.cb.onNavState(msg)
           else if (msg.type === 'hud_state') this.cb.onHudState(msg)
           else if (msg.type === 'cursor_event') this.cb.onCursorEvent?.(msg.cursor)
+          else if (msg.type === 'action_log') this.cb.onActionLog?.(msg.entries)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
         } catch {
           // ignore malformed messages
@@ -201,6 +204,14 @@ export class PilotBrowserWsClient {
   insertText(text: string): void {
     if (!text) return
     this.send({ type: 'insert_text', text })
+  }
+
+  takeover(): void {
+    this.send({ type: 'takeover' })
+  }
+
+  resumeAi(note?: string): void {
+    this.send({ type: 'resume_ai', ...(note ? { note } : {}) })
   }
 
   dispose(): void {

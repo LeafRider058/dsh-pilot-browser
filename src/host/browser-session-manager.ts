@@ -1,7 +1,15 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
-import type { BrowserDetectResult, ControlMode, CursorEventPayload, HudState, TabNavState } from '../shared/protocol.ts'
+import type {
+  ActionLogEntry,
+  ActionLogKind,
+  BrowserDetectResult,
+  ControlMode,
+  CursorEventPayload,
+  HudState,
+  TabNavState,
+} from '../shared/protocol.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
@@ -15,6 +23,9 @@ export interface ManagedTab {
   readonly cdp: CDPSession
   readonly screencast: ScreencastController
   readonly refMap: Map<string, SnapshotRefTarget>
+  readonly resumeWaiters: Set<() => void>
+  readonly actionLog: ActionLogEntry[]
+  pausedByUser: boolean
   cursorPos: { x: number; y: number }
   viewport: { width: number; height: number; dpr: number }
   navState: TabNavState
@@ -22,6 +33,7 @@ export interface ManagedTab {
   onNavState?: (state: TabNavState) => void
   onHudState?: (hud: HudState) => void
   onCursorEvent?: (cursor: CursorEventPayload) => void
+  onActionLog?: (entries: readonly ActionLogEntry[]) => void
   onFrame?: (frame: Uint8Array) => void
 }
 
@@ -40,7 +52,9 @@ export class BrowserSessionManager {
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly tabs = new Map<string, ManagedTab>()
   private readonly activeTabBySession = new Map<string, string>()
+  private actionSeq = 0
   private disposed = false
+  onRevealTab?: (sessionId: string, tabId: string, url?: string) => void
 
   detectBrowser(): BrowserDetectResult {
     return detectLocalBrowser()
@@ -142,6 +156,9 @@ export class BrowserSessionManager {
       cdp,
       screencast,
       refMap: new Map(),
+      resumeWaiters: new Set(),
+      actionLog: [],
+      pausedByUser: false,
       cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
       viewport: vp,
       navState: {
@@ -292,13 +309,86 @@ export class BrowserSessionManager {
     tab.onCursorEvent?.(cursor)
   }
 
+  getSessionTabs(sessionId: string): ManagedTab[] {
+    const out: ManagedTab[] = []
+    for (const tab of this.tabs.values()) {
+      if (tab.sessionId === sessionId && !tab.page.isClosed()) {
+        out.push(tab)
+      }
+    }
+    return out
+  }
+
+  notifyRevealTab(sessionId: string, tabId: string, url?: string): void {
+    this.onRevealTab?.(sessionId, tabId, url)
+  }
+
+  recordAction(tab: ManagedTab, kind: ActionLogKind, text: string, detail?: string): void {
+    this.actionSeq += 1
+    const entry: ActionLogEntry = {
+      id: `act-${this.actionSeq}`,
+      ts: Date.now(),
+      kind,
+      text,
+      ...(detail ? { detail } : {}),
+    }
+    tab.actionLog.push(entry)
+    if (tab.actionLog.length > 15) {
+      tab.actionLog.splice(0, tab.actionLog.length - 15)
+    }
+    tab.onActionLog?.([...tab.actionLog])
+  }
+
+  setPausedByUser(tab: ManagedTab, paused: boolean, note?: string): void {
+    if (paused) {
+      tab.pausedByUser = true
+      this.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
+      this.setHud(tab, 'paused_by_user', '已由您接管 · AI 已暂停', 'human')
+      this.recordAction(tab, 'human', '用户接管浏览器控制')
+      return
+    }
+    tab.pausedByUser = false
+    for (const wake of [...tab.resumeWaiters]) {
+      wake()
+    }
+    tab.resumeWaiters.clear()
+    this.setHud(tab, 'idle', '已交回 AI 继续执行', 'ai', note)
+    this.recordAction(tab, 'human', '交回 AI 继续执行', note)
+  }
+
+  waitIfPaused(tab: ManagedTab, signal?: AbortSignal): Promise<void> {
+    if (!tab.pausedByUser) return Promise.resolve()
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+    }
+    return new Promise((resolve, reject) => {
+      const wake = (): void => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      const onAbort = (): void => {
+        tab.resumeWaiters.delete(wake)
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'))
+      }
+      tab.resumeWaiters.add(wake)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   setHud(
     tab: ManagedTab,
     phase: HudState['phase'],
     label: string,
     controlMode: ControlMode = tab.hud.controlMode,
+    detail?: string,
   ): void {
-    tab.hud = { phase, label, controlMode }
+    tab.hud = {
+      phase,
+      label,
+      controlMode,
+      ...(detail ? { detail } : {}),
+      pausedByUser: tab.pausedByUser,
+    }
     tab.onHudState?.(tab.hud)
   }
 

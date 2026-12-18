@@ -16,6 +16,7 @@ import {
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
+import { StatusHudBar } from './StatusHudBar.tsx'
 import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
 
 export interface TabInfoLike {
@@ -104,6 +105,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           connected: true,
           navState: msg.navState,
           hud: msg.hud,
+          actionLog: msg.actionLog ?? prev.actionLog,
           browser: msg.browser,
           hostError: undefined,
         }))
@@ -123,6 +125,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
       },
       onCursorEvent: (cursor) => {
         cursorRef.current?.pushEvent(cursor)
+      },
+      onActionLog: (entries) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          actionLog: entries,
+        }))
       },
       onHostError: (message) => {
         updateTabSnapshot(tab.id, (prev) => ({
@@ -276,9 +284,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     if (text) wsRef.current?.insertText(text)
   }
 
-  const { navState, hud, connected, browser, hostError } = snap
+  const { navState, hud, actionLog, connected, browser, hostError } = snap
   const hasUrl = Boolean(navState.url)
   const displayError = navState.error || hostError
+  const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
+  const isAiWorking =
+    hud.phase === 'thinking' || hud.phase === 'observing' || hud.phase === 'acting' || hud.phase === 'navigating'
 
   return (
     <div className="dpb-root">
@@ -346,6 +357,20 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
             title={connected ? '浏览器内核已连接' : '正在连接浏览器内核…'}
           />
         </form>
+
+        <button
+          type="button"
+          className="dpb-mode-pill"
+          data-mode={hud.controlMode}
+          data-paused={isPausedOrWaiting ? 'true' : 'false'}
+          title={isPausedOrWaiting ? '交回 AI 继续执行' : isAiWorking ? '暂停 AI 并由您接管' : '当前处于自由浏览模式'}
+          onClick={() => {
+            if (isPausedOrWaiting) wsRef.current?.resumeAi()
+            else if (isAiWorking) wsRef.current?.takeover()
+          }}
+        >
+          {isPausedOrWaiting ? '交回 AI' : hud.controlMode === 'ai' ? 'AI 操控中' : '自由浏览'}
+        </button>
 
         <button
           type="button"
@@ -440,10 +465,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           </div>
         )}
 
-        <div className="dpb-hud-pill" data-phase={hud.phase}>
-          <span className="dpb-hud-dot" />
-          <span>{hud.label}</span>
-        </div>
+        <StatusHudBar
+          hud={hud}
+          actionLog={actionLog}
+          onTakeover={() => wsRef.current?.takeover()}
+          onResumeAi={() => wsRef.current?.resumeAi()}
+        />
       </div>
     </div>
   )
