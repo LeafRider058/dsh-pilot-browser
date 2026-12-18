@@ -1,0 +1,219 @@
+/** WebSocket client connecting PilotBrowserBody to Host /pilot-browser/ws. */
+
+import {
+  decodeScreencastFrame,
+  WS_PATH,
+  type ClientMessage,
+  type HostMessage,
+  type KeyEventKind,
+  type MouseActionKind,
+  type MouseButtonKind,
+} from '../shared/protocol.ts'
+
+export interface WsClientCallbacks {
+  readonly sessionId: string
+  readonly tabId: string
+  readonly getViewport: () => { readonly width: number; readonly height: number; readonly dpr: number }
+  readonly getInitialUrl: () => string | undefined
+  readonly onConnectedChange: (connected: boolean) => void
+  readonly onAttached: (msg: Extract<HostMessage, { type: 'attached' }>) => void
+  readonly onNavState: (msg: Extract<HostMessage, { type: 'nav_state' }>) => void
+  readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
+  readonly onHostError: (message: string) => void
+  readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
+}
+
+export class PilotBrowserWsClient {
+  private ws: WebSocket | null = null
+  private disposed = false
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private backoffMs = 500
+  private decodingFrame = false
+
+  constructor(private readonly cb: WsClientCallbacks) {
+    this.connect()
+  }
+
+  private buildWsUrl(): string {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${proto}//${window.location.host}${WS_PATH}`
+  }
+
+  private connect(): void {
+    if (this.disposed) return
+    let socket: WebSocket
+    try {
+      socket = new WebSocket(this.buildWsUrl())
+    } catch {
+      this.scheduleReconnect()
+      return
+    }
+    socket.binaryType = 'arraybuffer'
+    this.ws = socket
+
+    socket.onopen = () => {
+      if (this.disposed || this.ws !== socket) return
+      this.backoffMs = 500
+      this.cb.onConnectedChange(true)
+      const vp = this.cb.getViewport()
+      this.send({
+        type: 'attach',
+        sessionId: this.cb.sessionId,
+        tabId: this.cb.tabId,
+        width: vp.width,
+        height: vp.height,
+        dpr: vp.dpr,
+        initialUrl: this.cb.getInitialUrl(),
+      })
+    }
+
+    socket.onmessage = (event) => {
+      if (this.disposed || this.ws !== socket) return
+      if (event.data instanceof ArrayBuffer) {
+        void this.handleBinaryFrame(event.data)
+        return
+      }
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data) as HostMessage
+          if (msg.type === 'attached') this.cb.onAttached(msg)
+          else if (msg.type === 'nav_state') this.cb.onNavState(msg)
+          else if (msg.type === 'hud_state') this.cb.onHudState(msg)
+          else if (msg.type === 'error') this.cb.onHostError(msg.message)
+        } catch {
+          // ignore malformed messages
+        }
+      }
+    }
+
+    socket.onclose = () => {
+      if (this.ws === socket) this.ws = null
+      this.cb.onConnectedChange(false)
+      this.scheduleReconnect()
+    }
+
+    socket.onerror = () => {
+      // onclose handles reconnect
+    }
+  }
+
+  private async handleBinaryFrame(buf: ArrayBuffer): Promise<void> {
+    const decoded = decodeScreencastFrame(buf)
+    if (!decoded) return
+    this.send({ type: 'frame_ack', seq: decoded.seq })
+    if (this.decodingFrame) return
+    this.decodingFrame = true
+    try {
+      const mime = decoded.format === 2 ? 'image/webp' : 'image/jpeg'
+      const copy = new Uint8Array(decoded.payload.byteLength)
+      copy.set(decoded.payload)
+      const blob = new Blob([copy.buffer], { type: mime })
+      const bitmap = await createImageBitmap(blob)
+      if (this.disposed) {
+        bitmap.close()
+        return
+      }
+      this.cb.onFrame({
+        seq: decoded.seq,
+        width: decoded.width,
+        height: decoded.height,
+        bitmap,
+      })
+    } catch {
+      // ignore corrupted frame
+    } finally {
+      this.decodingFrame = false
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer !== null) return
+    const delay = this.backoffMs
+    this.backoffMs = Math.min(8000, Math.round(this.backoffMs * 1.6))
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      this.connect()
+    }, delay)
+  }
+
+  private send(msg: ClientMessage): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg))
+    }
+  }
+
+  navigate(url: string): void {
+    this.send({ type: 'navigate', url })
+  }
+
+  goBack(): void {
+    this.send({ type: 'go_back' })
+  }
+
+  goForward(): void {
+    this.send({ type: 'go_forward' })
+  }
+
+  reload(): void {
+    this.send({ type: 'reload' })
+  }
+
+  stop(): void {
+    this.send({ type: 'stop' })
+  }
+
+  resize(width: number, height: number, dpr: number): void {
+    this.send({ type: 'resize', width, height, dpr })
+  }
+
+  setVisibility(visible: boolean): void {
+    this.send({ type: 'visibility', visible })
+  }
+
+  sendMouse(
+    action: MouseActionKind,
+    x: number,
+    y: number,
+    opts?: {
+      readonly button?: MouseButtonKind
+      readonly clickCount?: number
+      readonly deltaX?: number
+      readonly deltaY?: number
+      readonly modifiers?: number
+    },
+  ): void {
+    this.send({
+      type: 'mouse',
+      action,
+      x,
+      y,
+      ...opts,
+    })
+  }
+
+  sendKey(action: KeyEventKind, key: string, code: string, modifiers = 0, text?: string): void {
+    this.send({ type: 'key', action, key, code, modifiers, ...(text ? { text } : {}) })
+  }
+
+  insertText(text: string): void {
+    if (!text) return
+    this.send({ type: 'insert_text', text })
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.ws) {
+      try {
+        this.ws.close()
+      } catch {
+        // ignore
+      }
+      this.ws = null
+    }
+  }
+}

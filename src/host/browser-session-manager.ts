@@ -1,0 +1,397 @@
+/** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
+
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
+import type { BrowserDetectResult, ControlMode, HudState, TabNavState } from '../shared/protocol.ts'
+import { detectLocalBrowser } from './browser-detect.ts'
+import { ScreencastController } from './screencast-service.ts'
+import { extractHostLabel, normalizeAddressInput } from './url-utils.ts'
+
+export interface ManagedTab {
+  readonly key: string
+  readonly sessionId: string
+  readonly tabId: string
+  readonly page: Page
+  readonly cdp: CDPSession
+  readonly screencast: ScreencastController
+  viewport: { width: number; height: number; dpr: number }
+  navState: TabNavState
+  hud: HudState
+  onNavState?: (state: TabNavState) => void
+  onHudState?: (hud: HudState) => void
+  onFrame?: (frame: Uint8Array) => void
+}
+
+const DEFAULT_VIEWPORT = { width: 800, height: 720, dpr: 1 }
+
+function clampViewport(width?: number, height?: number, dpr?: number): { width: number; height: number; dpr: number } {
+  const w = Number.isFinite(width) ? Math.max(320, Math.min(1920, Math.round(width!))) : DEFAULT_VIEWPORT.width
+  const h = Number.isFinite(height) ? Math.max(240, Math.min(1440, Math.round(height!))) : DEFAULT_VIEWPORT.height
+  const d = Number.isFinite(dpr) ? Math.max(1, Math.min(2, Number(dpr!))) : DEFAULT_VIEWPORT.dpr
+  return { width: w, height: h, dpr: d }
+}
+
+export class BrowserSessionManager {
+  private browser: Browser | null = null
+  private launching: Promise<Browser> | null = null
+  private readonly contexts = new Map<string, BrowserContext>()
+  private readonly tabs = new Map<string, ManagedTab>()
+  private disposed = false
+
+  detectBrowser(): BrowserDetectResult {
+    return detectLocalBrowser()
+  }
+
+  private async ensureBrowser(): Promise<Browser> {
+    if (this.disposed) {
+      throw new Error('BrowserSessionManager has been disposed')
+    }
+    if (this.browser && this.browser.isConnected()) {
+      return this.browser
+    }
+    if (this.launching) {
+      return this.launching
+    }
+    this.launching = (async () => {
+      const detected = this.detectBrowser()
+      if (!detected.found || !detected.executablePath) {
+        throw new Error(`未检测到本机 Chrome/Edge/Chromium，请先安装：${detected.installCommand}`)
+      }
+      const browser = await chromium.launch({
+        executablePath: detected.executablePath,
+        headless: true,
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+        ],
+      })
+      browser.on('disconnected', () => {
+        if (this.browser === browser) {
+          this.browser = null
+        }
+        this.contexts.clear()
+        this.tabs.clear()
+      })
+      this.browser = browser
+      return browser
+    })()
+
+    try {
+      return await this.launching
+    } finally {
+      this.launching = null
+    }
+  }
+
+  private async ensureContext(sessionId: string): Promise<BrowserContext> {
+    const existing = this.contexts.get(sessionId)
+    if (existing) return existing
+    const browser = await this.ensureBrowser()
+    const context = await browser.newContext({
+      viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
+      deviceScaleFactor: 1,
+      ignoreHTTPSErrors: true,
+    })
+    context.on('close', () => {
+      this.contexts.delete(sessionId)
+    })
+    this.contexts.set(sessionId, context)
+    return context
+  }
+
+  async ensureTab(
+    sessionId: string,
+    tabId: string,
+    viewport?: { width?: number; height?: number; dpr?: number },
+  ): Promise<ManagedTab> {
+    const key = `${sessionId}:${tabId}`
+    const existing = this.tabs.get(key)
+    if (existing && !existing.page.isClosed()) {
+      if (viewport) {
+        await this.resize(existing, viewport.width, viewport.height, viewport.dpr)
+      }
+      return existing
+    }
+
+    const vp = clampViewport(viewport?.width, viewport?.height, viewport?.dpr)
+    const context = await this.ensureContext(sessionId)
+    const page = await context.newPage()
+    await page.setViewportSize({ width: vp.width, height: vp.height })
+    const cdp = await context.newCDPSession(page)
+
+    let managed!: ManagedTab
+
+    const screencast = new ScreencastController({
+      cdp,
+      getViewport: () => ({ width: managed.viewport.width, height: managed.viewport.height }),
+      onFrame: (frame) => {
+        managed.onFrame?.(frame)
+      },
+    })
+
+    managed = {
+      key,
+      sessionId,
+      tabId,
+      page,
+      cdp,
+      screencast,
+      viewport: vp,
+      navState: {
+        url: '',
+        title: 'Pilot Browser',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      },
+      hud: {
+        phase: 'idle',
+        label: '就绪 · 自由浏览模式',
+        controlMode: 'human',
+      },
+    }
+
+    const refreshHistory = async (): Promise<{ canGoBack: boolean; canGoForward: boolean }> => {
+      try {
+        const hist = await cdp.send('Page.getNavigationHistory') as {
+          currentIndex: number
+          entries: unknown[]
+        }
+        return {
+          canGoBack: hist.currentIndex > 0,
+          canGoForward: hist.currentIndex >= 0 && hist.currentIndex < hist.entries.length - 1,
+        }
+      } catch {
+        return { canGoBack: managed.navState.canGoBack, canGoForward: managed.navState.canGoForward }
+      }
+    }
+
+    const syncNavState = async (loadingOverride?: boolean, errorOverride?: string): Promise<void> => {
+      if (page.isClosed()) return
+      const rawUrl = page.url()
+      const url = rawUrl === 'about:blank' ? '' : rawUrl
+      let title = ''
+      try {
+        title = await page.title()
+      } catch {
+        title = ''
+      }
+      const hist = await refreshHistory()
+      managed.navState = {
+        url,
+        title: title || extractHostLabel(url),
+        loading: loadingOverride ?? managed.navState.loading,
+        canGoBack: hist.canGoBack,
+        canGoForward: hist.canGoForward,
+        ...(errorOverride ? { error: errorOverride } : {}),
+      }
+      managed.onNavState?.(managed.navState)
+    }
+
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) {
+        void syncNavState()
+      }
+    })
+    page.on('domcontentloaded', () => {
+      void syncNavState(false)
+      void screencast.captureSnapshotFrame()
+    })
+    page.on('load', () => {
+      void syncNavState(false)
+      void screencast.captureSnapshotFrame()
+      if (managed.hud.phase === 'navigating') {
+        this.setHud(managed, 'idle', '就绪 · 自由浏览模式', managed.hud.controlMode)
+      }
+    })
+    page.on('popup', (popup) => {
+      void (async () => {
+        try {
+          await popup.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => undefined)
+          const targetUrl = popup.url()
+          await popup.close().catch(() => undefined)
+          if (targetUrl && targetUrl !== 'about:blank') {
+            await this.navigate(managed, targetUrl)
+          }
+        } catch {
+          // ignore popup errors
+        }
+      })()
+    })
+    page.on('close', () => {
+      this.tabs.delete(key)
+      void screencast.dispose()
+    })
+
+    this.tabs.set(key, managed)
+    await screencast.start()
+    return managed
+  }
+
+  getTab(sessionId: string, tabId: string): ManagedTab | undefined {
+    return this.tabs.get(`${sessionId}:${tabId}`)
+  }
+
+  setHud(
+    tab: ManagedTab,
+    phase: HudState['phase'],
+    label: string,
+    controlMode: ControlMode = tab.hud.controlMode,
+  ): void {
+    tab.hud = { phase, label, controlMode }
+    tab.onHudState?.(tab.hud)
+  }
+
+  async navigate(tab: ManagedTab, rawInput: string): Promise<void> {
+    const normalized = normalizeAddressInput(rawInput)
+    if (!normalized.ok) {
+      tab.navState = { ...tab.navState, loading: false, error: normalized.reason }
+      tab.onNavState?.(tab.navState)
+      return
+    }
+    const targetUrl = normalized.url
+    const hostLabel = extractHostLabel(targetUrl)
+    tab.navState = { ...tab.navState, url: targetUrl, loading: true, error: undefined }
+    tab.onNavState?.(tab.navState)
+    this.setHud(tab, 'navigating', `正在打开 ${hostLabel}…`)
+
+    try {
+      await tab.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+      await tab.screencast.captureSnapshotFrame()
+      const title = await tab.page.title().catch(() => '')
+      const hist = await tab.cdp.send('Page.getNavigationHistory').catch(() => null) as {
+        currentIndex: number
+        entries: unknown[]
+      } | null
+      tab.navState = {
+        url: tab.page.url() === 'about:blank' ? targetUrl : tab.page.url(),
+        title: title || hostLabel,
+        loading: false,
+        canGoBack: hist ? hist.currentIndex > 0 : tab.navState.canGoBack,
+        canGoForward: hist ? hist.currentIndex < hist.entries.length - 1 : tab.navState.canGoForward,
+      }
+      tab.onNavState?.(tab.navState)
+      this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      tab.navState = { ...tab.navState, loading: false, error: `加载失败：${msg}` }
+      tab.onNavState?.(tab.navState)
+      this.setHud(tab, 'idle', '页面加载出错')
+    }
+  }
+
+  async goBack(tab: ManagedTab): Promise<void> {
+    try {
+      await tab.page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 })
+      await tab.screencast.captureSnapshotFrame()
+    } catch {
+      // ignore if cannot go back
+    }
+  }
+
+  async goForward(tab: ManagedTab): Promise<void> {
+    try {
+      await tab.page.goForward({ waitUntil: 'domcontentloaded', timeout: 15_000 })
+      await tab.screencast.captureSnapshotFrame()
+    } catch {
+      // ignore if cannot go forward
+    }
+  }
+
+  async reload(tab: ManagedTab): Promise<void> {
+    const url = tab.navState.url || tab.page.url()
+    if (!url || url === 'about:blank') return
+    tab.navState = { ...tab.navState, loading: true, error: undefined }
+    tab.onNavState?.(tab.navState)
+    this.setHud(tab, 'navigating', `正在刷新 ${extractHostLabel(url)}…`)
+    try {
+      await tab.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
+      await tab.screencast.captureSnapshotFrame()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      tab.navState = { ...tab.navState, loading: false, error: `刷新失败：${msg}` }
+      tab.onNavState?.(tab.navState)
+    } finally {
+      tab.navState = { ...tab.navState, loading: false }
+      tab.onNavState?.(tab.navState)
+      this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
+    }
+  }
+
+  async stop(tab: ManagedTab): Promise<void> {
+    try {
+      await tab.cdp.send('Page.stopLoading')
+    } catch {
+      // ignore
+    }
+    tab.navState = { ...tab.navState, loading: false }
+    tab.onNavState?.(tab.navState)
+    this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
+  }
+
+  async resize(tab: ManagedTab, width?: number, height?: number, dpr?: number): Promise<void> {
+    const next = clampViewport(width, height, dpr)
+    if (next.width === tab.viewport.width && next.height === tab.viewport.height && next.dpr === tab.viewport.dpr) {
+      return
+    }
+    tab.viewport = next
+    try {
+      await tab.page.setViewportSize({ width: next.width, height: next.height })
+      tab.screencast.scheduleRestart()
+    } catch {
+      // ignore if page closed
+    }
+  }
+
+  async closeTab(sessionId: string, tabId: string): Promise<void> {
+    const key = `${sessionId}:${tabId}`
+    const tab = this.tabs.get(key)
+    if (!tab) return
+    this.tabs.delete(key)
+    await tab.screencast.dispose()
+    if (!tab.page.isClosed()) {
+      await tab.page.close().catch(() => undefined)
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.sessionId === sessionId) {
+        await this.closeTab(sessionId, tab.tabId)
+      }
+    }
+    const ctx = this.contexts.get(sessionId)
+    if (ctx) {
+      this.contexts.delete(sessionId)
+      await ctx.close().catch(() => undefined)
+    }
+  }
+
+  stats(): { connected: boolean; contexts: number; tabs: number } {
+    return {
+      connected: Boolean(this.browser?.isConnected()),
+      contexts: this.contexts.size,
+      tabs: this.tabs.size,
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    for (const tab of [...this.tabs.values()]) {
+      await tab.screencast.dispose().catch(() => undefined)
+      if (!tab.page.isClosed()) {
+        await tab.page.close().catch(() => undefined)
+      }
+    }
+    this.tabs.clear()
+    for (const ctx of [...this.contexts.values()]) {
+      await ctx.close().catch(() => undefined)
+    }
+    this.contexts.clear()
+    if (this.browser) {
+      await this.browser.close().catch(() => undefined)
+      this.browser = null
+    }
+  }
+}

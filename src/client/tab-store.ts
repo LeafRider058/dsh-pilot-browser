@@ -1,0 +1,68 @@
+/** Lightweight external store shared between PilotBrowserBody and PilotBrowserTitle. */
+
+import type { BrowserDetectResult, HudState, TabNavState } from '../shared/protocol.ts'
+
+export interface ClientTabSnapshot {
+  readonly navState: TabNavState
+  readonly hud: HudState
+  readonly connected: boolean
+  readonly browser?: BrowserDetectResult
+  readonly hostError?: string
+}
+
+const DEFAULT_SNAPSHOT: ClientTabSnapshot = {
+  navState: {
+    url: '',
+    title: 'Pilot Browser',
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+  },
+  hud: {
+    phase: 'idle',
+    label: '正在连接浏览器引擎…',
+    controlMode: 'human',
+  },
+  connected: false,
+}
+
+const snapshots = new Map<string, ClientTabSnapshot>()
+const listeners = new Set<() => void>()
+
+function emit(): void {
+  for (const fn of listeners) {
+    try {
+      fn()
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeTabStore(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+export function getTabSnapshot(tabId: string): ClientTabSnapshot {
+  return snapshots.get(tabId) ?? DEFAULT_SNAPSHOT
+}
+
+export function updateTabSnapshot(
+  tabId: string,
+  updater: (prev: ClientTabSnapshot) => ClientTabSnapshot,
+): void {
+  const prev = getTabSnapshot(tabId)
+  const next = updater(prev)
+  if (next === prev) return
+  snapshots.set(tabId, next)
+  emit()
+}
+
+export function removeTabSnapshot(tabId: string): void {
+  if (snapshots.delete(tabId)) {
+    emit()
+  }
+}

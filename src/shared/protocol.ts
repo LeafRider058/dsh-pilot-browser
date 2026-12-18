@@ -1,0 +1,146 @@
+/** Shared Host/Client protocol types, constants, and binary screencast codec. */
+
+export const PLUGIN_ID = 'dsh-pilot-browser'
+export const TAB_KIND = 'pilot-browser'
+export const WS_PATH = '/pilot-browser/ws'
+export const STATUS_PATH = '/api/dsh-pilot-browser/status'
+
+export type ControlMode = 'human' | 'ai'
+
+export type AgentBrowserPhase =
+  | 'idle'
+  | 'thinking'
+  | 'observing'
+  | 'navigating'
+  | 'acting'
+  | 'waiting_human'
+  | 'paused_by_user'
+
+export interface BrowserDetectResult {
+  readonly found: boolean
+  readonly executablePath: string | null
+  readonly source: 'env' | 'chrome' | 'edge' | 'chromium' | 'playwright-cache' | 'none'
+  readonly installCommand: string
+}
+
+export interface TabNavState {
+  readonly url: string
+  readonly title: string
+  readonly loading: boolean
+  readonly canGoBack: boolean
+  readonly canGoForward: boolean
+  readonly error?: string
+}
+
+export interface HudState {
+  readonly phase: AgentBrowserPhase
+  readonly label: string
+  readonly controlMode: ControlMode
+}
+
+export type MouseActionKind = 'move' | 'down' | 'up' | 'wheel'
+export type MouseButtonKind = 'none' | 'left' | 'right' | 'middle'
+export type KeyEventKind = 'keyDown' | 'keyUp'
+
+export type ClientMessage =
+  | {
+      readonly type: 'attach'
+      readonly sessionId: string
+      readonly tabId: string
+      readonly width?: number
+      readonly height?: number
+      readonly dpr?: number
+      readonly initialUrl?: string
+    }
+  | { readonly type: 'navigate'; readonly url: string }
+  | { readonly type: 'go_back' }
+  | { readonly type: 'go_forward' }
+  | { readonly type: 'reload' }
+  | { readonly type: 'stop' }
+  | { readonly type: 'resize'; readonly width: number; readonly height: number; readonly dpr?: number }
+  | { readonly type: 'visibility'; readonly visible: boolean }
+  | { readonly type: 'frame_ack'; readonly seq: number }
+  | {
+      readonly type: 'mouse'
+      readonly action: MouseActionKind
+      readonly x: number
+      readonly y: number
+      readonly button?: MouseButtonKind
+      readonly clickCount?: number
+      readonly deltaX?: number
+      readonly deltaY?: number
+      readonly modifiers?: number
+    }
+  | {
+      readonly type: 'key'
+      readonly action: KeyEventKind
+      readonly key: string
+      readonly code: string
+      readonly text?: string
+      readonly modifiers?: number
+    }
+  | { readonly type: 'insert_text'; readonly text: string }
+  | { readonly type: 'set_control_mode'; readonly mode: ControlMode }
+  | { readonly type: 'close_tab' }
+
+export type HostMessage =
+  | {
+      readonly type: 'attached'
+      readonly sessionId: string
+      readonly tabId: string
+      readonly navState: TabNavState
+      readonly hud: HudState
+      readonly browser: BrowserDetectResult
+    }
+  | { readonly type: 'nav_state'; readonly navState: TabNavState }
+  | { readonly type: 'hud_state'; readonly hud: HudState }
+  | { readonly type: 'error'; readonly code: string; readonly message: string }
+
+/**
+ * Binary Screencast Frame Layout (9-byte header + image payload):
+ * - Byte 0:     format (1 = jpeg, 2 = webp)
+ * - Bytes 1..4: uint32 BE sequence number
+ * - Bytes 5..6: uint16 BE viewport width (CSS px)
+ * - Bytes 7..8: uint16 BE viewport height (CSS px)
+ * - Bytes 9..N: encoded image bytes
+ */
+export const FRAME_HEADER_SIZE = 9
+export const FRAME_FORMAT_JPEG = 1
+export const FRAME_FORMAT_WEBP = 2
+
+export interface DecodedScreencastFrame {
+  readonly format: number
+  readonly seq: number
+  readonly width: number
+  readonly height: number
+  readonly payload: Uint8Array
+}
+
+export function encodeScreencastFrame(
+  format: number,
+  seq: number,
+  width: number,
+  height: number,
+  payload: Uint8Array,
+): Uint8Array {
+  const out = new Uint8Array(FRAME_HEADER_SIZE + payload.byteLength)
+  const view = new DataView(out.buffer, out.byteOffset, FRAME_HEADER_SIZE)
+  view.setUint8(0, format & 0xff)
+  view.setUint32(1, seq >>> 0, false)
+  view.setUint16(5, Math.max(0, Math.min(65535, Math.round(width))), false)
+  view.setUint16(7, Math.max(0, Math.min(65535, Math.round(height))), false)
+  out.set(payload, FRAME_HEADER_SIZE)
+  return out
+}
+
+export function decodeScreencastFrame(data: ArrayBuffer | Uint8Array): DecodedScreencastFrame | null {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
+  if (bytes.byteLength < FRAME_HEADER_SIZE) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, FRAME_HEADER_SIZE)
+  const format = view.getUint8(0)
+  const seq = view.getUint32(1, false)
+  const width = view.getUint16(5, false)
+  const height = view.getUint16(7, false)
+  const payload = bytes.subarray(FRAME_HEADER_SIZE)
+  return { format, seq, width, height, payload }
+}

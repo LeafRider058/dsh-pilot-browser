@@ -1,0 +1,440 @@
+/** Main interactive sidebar browser viewport component. */
+
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ClipboardEvent,
+  type CompositionEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type SyntheticEvent,
+  type WheelEvent,
+} from 'react'
+import { ensureStyles } from '../styles.ts'
+import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
+import { PilotBrowserWsClient } from '../ws-client.ts'
+
+export interface TabInfoLike {
+  readonly tab: {
+    readonly id: string
+    readonly title: string
+    readonly visible: boolean
+    readonly navigation: { readonly params?: { readonly url?: string } }
+    readonly actions: {
+      bindCommands(commands: { readonly refresh?: () => void }): () => void
+    }
+  }
+}
+
+export interface PilotBrowserBodyProps {
+  readonly sessionId: string
+  readonly useTabInfo: () => TabInfoLike
+}
+
+const QUICK_SITES = [
+  { label: 'GitHub', url: 'https://github.com' },
+  { label: 'Bilibili', url: 'https://www.bilibili.com' },
+  { label: 'DeepSeek', url: 'https://chat.deepseek.com' },
+  { label: 'Example', url: 'https://example.com' },
+]
+
+function eventModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0)
+}
+
+function mapMouseButton(button: number): 'left' | 'middle' | 'right' {
+  if (button === 1) return 'middle'
+  if (button === 2) return 'right'
+  return 'left'
+}
+
+export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProps): ReactNode {
+  ensureStyles()
+  const { tab } = useTabInfo()
+  const snap = useSyncExternalStore(subscribeTabStore, () => getTabSnapshot(tab.id))
+  const [draftUrl, setDraftUrl] = useState(() => tab.navigation.params?.url ?? '')
+  const [editingUrl, setEditingUrl] = useState(false)
+
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const imeRef = useRef<HTMLTextAreaElement | null>(null)
+  const wsRef = useRef<PilotBrowserWsClient | null>(null)
+  const remoteVpRef = useRef<{ width: number; height: number }>({ width: 800, height: 720 })
+  const composingRef = useRef(false)
+  const lastMoveAtRef = useRef(0)
+
+  const initialUrlRef = useRef(tab.navigation.params?.url)
+
+  useEffect(() => {
+    if (!editingUrl) {
+      setDraftUrl(snap.navState.url || initialUrlRef.current || '')
+    }
+  }, [snap.navState.url, editingUrl])
+
+  useEffect(() => {
+    const client = new PilotBrowserWsClient({
+      sessionId,
+      tabId: tab.id,
+      getViewport: () => {
+        const rect = wrapRef.current?.getBoundingClientRect()
+        return {
+          width: Math.max(320, Math.round(rect?.width || 800)),
+          height: Math.max(240, Math.round(rect?.height || 720)),
+          dpr: Math.min(2, window.devicePixelRatio || 1),
+        }
+      },
+      getInitialUrl: () => initialUrlRef.current,
+      onConnectedChange: (connected) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          connected,
+          hud: connected
+            ? prev.hud
+            : { ...prev.hud, label: '连接断开，正在重连…' },
+        }))
+      },
+      onAttached: (msg) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          connected: true,
+          navState: msg.navState,
+          hud: msg.hud,
+          browser: msg.browser,
+          hostError: undefined,
+        }))
+      },
+      onNavState: (msg) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          navState: msg.navState,
+          hostError: undefined,
+        }))
+      },
+      onHudState: (msg) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          hud: msg.hud,
+        }))
+      },
+      onHostError: (message) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          hostError: message,
+        }))
+      },
+      onFrame: ({ width, height, bitmap }) => {
+        remoteVpRef.current = { width: Math.max(1, width), height: Math.max(1, height) }
+        const canvas = canvasRef.current
+        if (!canvas) {
+          bitmap.close()
+          return
+        }
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width
+          canvas.height = bitmap.height
+        }
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        }
+        bitmap.close()
+      },
+    })
+    wsRef.current = client
+    const unbind = tab.actions.bindCommands({ refresh: () => { client.reload() } })
+
+    return () => {
+      unbind()
+      client.dispose()
+      if (wsRef.current === client) wsRef.current = null
+    }
+  }, [sessionId, tab.id, tab.actions])
+
+  useEffect(() => {
+    wsRef.current?.setVisibility(tab.visible)
+  }, [tab.visible])
+
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      if (!rect || rect.width < 50 || rect.height < 50) return
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        wsRef.current?.resize(
+          Math.round(rect.width),
+          Math.round(rect.height),
+          Math.min(2, window.devicePixelRatio || 1),
+        )
+      }, 150)
+    })
+    ro.observe(el)
+    return () => {
+      if (timer !== null) clearTimeout(timer)
+      ro.disconnect()
+    }
+  }, [])
+
+  const toRemoteCoords = (e: MouseEvent<HTMLCanvasElement>): { x: number; y: number } => {
+    const canvas = canvasRef.current
+    if (!canvas) return { x: 0, y: 0 }
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 }
+    const relX = (e.clientX - rect.left) / rect.width
+    const relY = (e.clientY - rect.top) / rect.height
+    return {
+      x: Math.round(relX * remoteVpRef.current.width),
+      y: Math.round(relY * remoteVpRef.current.height),
+    }
+  }
+
+  const handleNavigateSubmit = (e: SyntheticEvent): void => {
+    e.preventDefault()
+    setEditingUrl(false)
+    if (!draftUrl.trim()) return
+    wsRef.current?.navigate(draftUrl)
+    imeRef.current?.focus()
+  }
+
+  const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>): void => {
+    const now = performance.now()
+    if (now - lastMoveAtRef.current < 16) return
+    lastMoveAtRef.current = now
+    const { x, y } = toRemoteCoords(e)
+    wsRef.current?.sendMouse('move', x, y, { modifiers: eventModifiers(e) })
+  }
+
+  const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>): void => {
+    e.preventDefault()
+    imeRef.current?.focus()
+    const { x, y } = toRemoteCoords(e)
+    wsRef.current?.sendMouse('down', x, y, {
+      button: mapMouseButton(e.button),
+      clickCount: Math.max(1, e.detail || 1),
+      modifiers: eventModifiers(e),
+    })
+  }
+
+  const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>): void => {
+    const { x, y } = toRemoteCoords(e)
+    wsRef.current?.sendMouse('up', x, y, {
+      button: mapMouseButton(e.button),
+      clickCount: Math.max(1, e.detail || 1),
+      modifiers: eventModifiers(e),
+    })
+  }
+
+  const handleWheel = (e: WheelEvent<HTMLCanvasElement>): void => {
+    const { x, y } = toRemoteCoords(e)
+    wsRef.current?.sendMouse('wheel', x, y, {
+      deltaX: Math.round(e.deltaX),
+      deltaY: Math.round(e.deltaY),
+      modifiers: eventModifiers(e),
+    })
+  }
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (composingRef.current || e.nativeEvent.isComposing) return
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return
+    if (e.key === 'Process' || e.key === 'Dead') return
+    e.preventDefault()
+    wsRef.current?.sendKey('keyDown', e.key, e.code, eventModifiers(e))
+  }
+
+  const handleKeyUp = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (composingRef.current || e.nativeEvent.isComposing) return
+    if (e.key === 'Process' || e.key === 'Dead') return
+    e.preventDefault()
+    wsRef.current?.sendKey('keyUp', e.key, e.code, eventModifiers(e))
+  }
+
+  const handleCompositionStart = (): void => {
+    composingRef.current = true
+  }
+
+  const handleCompositionEnd = (e: CompositionEvent<HTMLTextAreaElement>): void => {
+    composingRef.current = false
+    const text = e.data
+    if (imeRef.current) imeRef.current.value = ''
+    if (text) wsRef.current?.insertText(text)
+  }
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
+    e.preventDefault()
+    const text = e.clipboardData?.getData('text/plain')
+    if (text) wsRef.current?.insertText(text)
+  }
+
+  const { navState, hud, connected, browser, hostError } = snap
+  const hasUrl = Boolean(navState.url)
+  const displayError = navState.error || hostError
+
+  return (
+    <div className="dpb-root">
+      <div className="dpb-toolbar">
+        <button
+          type="button"
+          className="dpb-btn"
+          title="后退"
+          aria-label="后退"
+          disabled={!navState.canGoBack}
+          onClick={() => wsRef.current?.goBack()}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="dpb-btn"
+          title="前进"
+          aria-label="前进"
+          disabled={!navState.canGoForward}
+          onClick={() => wsRef.current?.goForward()}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="dpb-btn"
+          title={navState.loading ? '停止加载' : '刷新'}
+          aria-label={navState.loading ? '停止加载' : '刷新'}
+          disabled={!hasUrl}
+          onClick={() => (navState.loading ? wsRef.current?.stop() : wsRef.current?.reload())}
+        >
+          {navState.loading ? (
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+          ) : (
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M13 8a5 5 0 1 1-1.3-3.36M13 2.8v2.7h-2.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          )}
+        </button>
+
+        <form className="dpb-addr-form" onSubmit={handleNavigateSubmit}>
+          <input
+            className="dpb-addr-input"
+            value={draftUrl}
+            placeholder="输入任意网址或搜索词，按回车打开…"
+            aria-label="地址栏"
+            spellCheck={false}
+            onFocus={(e) => {
+              setEditingUrl(true)
+              e.currentTarget.select()
+            }}
+            onBlur={() => setEditingUrl(false)}
+            onChange={(e) => setDraftUrl(e.currentTarget.value)}
+          />
+          <span
+            className="dpb-conn-dot"
+            data-connected={connected ? 'true' : 'false'}
+            title={connected ? '浏览器内核已连接' : '正在连接浏览器内核…'}
+          />
+        </form>
+
+        <button
+          type="button"
+          className="dpb-btn"
+          title="在外部浏览器打开"
+          aria-label="在外部浏览器打开"
+          disabled={!hasUrl}
+          onClick={() => {
+            if (navState.url) window.open(navState.url, '_blank', 'noopener,noreferrer')
+          }}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5M9.5 2.5h4v4M13.3 2.7L7.5 8.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      </div>
+
+      <div className="dpb-progress-track">
+        {navState.loading && <div className="dpb-progress-bar" />}
+      </div>
+
+      {displayError && (
+        <div className="dpb-error-banner" role="alert">
+          {displayError}
+        </div>
+      )}
+
+      <div ref={wrapRef} className="dpb-viewport-wrap" data-phase={hud.phase}>
+        <textarea
+          ref={imeRef}
+          className="dpb-ime-sink"
+          aria-hidden="true"
+          tabIndex={-1}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
+          onPaste={handlePaste}
+          onChange={() => {
+            if (!composingRef.current && imeRef.current) {
+              imeRef.current.value = ''
+            }
+          }}
+        />
+        <canvas
+          ref={canvasRef}
+          className="dpb-canvas"
+          tabIndex={0}
+          onMouseMove={handleMouseMove}
+          onMouseDown={handleMouseDown}
+          onMouseUp={handleMouseUp}
+          onWheel={handleWheel}
+          onContextMenu={(e) => e.preventDefault()}
+        />
+
+        {!hasUrl && (
+          <div className="dpb-overlay-center">
+            {browser && !browser.found ? (
+              <>
+                <p className="dpb-start-title">未检测到本机 Chromium 内核</p>
+                <p className="dpb-start-sub">
+                  请安装 Google Chrome / Microsoft Edge，或在终端运行：
+                  <br />
+                  <code>{browser.installCommand}</code>
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="dpb-start-title">Pilot Browser 侧边工作台</p>
+                <p className="dpb-start-sub">
+                  基于真实 Chromium 内核串流，无视 iframe 跨域限制。输入任意网址或点击下方快速入口开始浏览：
+                </p>
+                <div className="dpb-quick-chips">
+                  {QUICK_SITES.map((site) => (
+                    <button
+                      key={site.url}
+                      type="button"
+                      className="dpb-chip"
+                      onClick={() => wsRef.current?.navigate(site.url)}
+                    >
+                      {site.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="dpb-hud-pill" data-phase={hud.phase}>
+          <span className="dpb-hud-dot" />
+          <span>{hud.label}</span>
+        </div>
+      </div>
+    </div>
+  )
+}

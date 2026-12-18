@@ -1,0 +1,68 @@
+/** DSH Client Plugin entry for dsh-pilot-browser. */
+
+import { PilotBrowserBody, type PilotBrowserBodyProps } from './components/PilotBrowserBody.tsx'
+import { PilotBrowserTitle, type PilotBrowserTitleProps } from './components/PilotBrowserTitle.tsx'
+import { PLUGIN_ID, TAB_KIND } from '../shared/protocol.ts'
+
+export const name = PLUGIN_ID
+export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs']
+
+export interface ClientContextLike {
+  slots: {
+    inject(slotName: string, factory: () => () => void): () => void
+    register(options: Record<string, unknown>, component: unknown): () => void
+  }
+  sidebarRightTabs: {
+    register(definition: Record<string, unknown>): () => void
+  }
+  effect(fn: () => (() => void) | void, label?: string): () => void
+}
+
+export function apply(ctx: ClientContextLike): void {
+  ctx.effect(() => {
+    const disposeTabType = ctx.sidebarRightTabs.register({
+      id: PLUGIN_ID,
+      kind: TAB_KIND,
+      multiple: true,
+      priority: 'extension',
+      title: () => 'Pilot Browser',
+      guide: [
+        {
+          id: 'new',
+          order: 25,
+          title: () => 'Pilot Browser',
+          description: () => '打开真实 Chromium 侧边浏览器，无视跨域限制并支持后续 AI 协同操控',
+        },
+      ],
+    })
+
+    const disposeBody = ctx.slots.inject('sidebar.right.pane.tab', () =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab',
+          key: PLUGIN_ID,
+          inject: (sessionId: string): Pick<PilotBrowserBodyProps, 'sessionId'> => ({ sessionId }),
+        },
+        PilotBrowserBody as unknown as (props: PilotBrowserBodyProps) => unknown,
+      ),
+    )
+
+    const disposeTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key: PLUGIN_ID,
+        },
+        PilotBrowserTitle as unknown as (props: PilotBrowserTitleProps) => unknown,
+      ),
+    )
+
+    return () => {
+      disposeTitle()
+      disposeBody()
+      disposeTabType()
+    }
+  }, 'dsh-pilot-browser: client')
+}
+
+export default { name, inject, apply }
