@@ -38,7 +38,12 @@ function candidatePaths(): ReadonlyArray<{ path: string; source: 'chrome' | 'edg
   ]
 }
 
-export function detectLocalBrowser(): BrowserDetectResult {
+export function detectLocalBrowser(customExecutablePath?: string): BrowserDetectResult {
+  const custom = customExecutablePath?.trim()
+  if (custom && existsSync(custom)) {
+    return { found: true, executablePath: custom, source: 'env', installCommand: INSTALL_CMD }
+  }
+
   const envPath = process.env.DSH_PILOT_BROWSER_EXECUTABLE?.trim()
   if (envPath && existsSync(envPath)) {
     return { found: true, executablePath: envPath, source: 'env', installCommand: INSTALL_CMD }

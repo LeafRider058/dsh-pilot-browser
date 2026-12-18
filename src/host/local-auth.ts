@@ -35,10 +35,15 @@ export function checkLocalAccess(
     return { ok: false, status: 403, reason: 'non-loopback peer rejected' }
   }
   const origin = req.headers.origin
-  if (typeof origin === 'string' && origin.length > 0 && origin !== 'null') {
+  if (typeof origin === 'string' && origin.length > 0) {
+    if (origin === 'null') {
+      return { ok: false, status: 403, reason: 'opaque null origin rejected' }
+    }
     if (extraOrigins.has(origin)) return { ok: true }
     try {
       const parsed = new URL(origin)
+      // DSH Desktop Electron renderer runs on custom scheme `dsh-app://app`
+      if (parsed.protocol === 'dsh-app:') return { ok: true }
       if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
         return { ok: false, status: 403, reason: `foreign origin rejected: ${origin}` }
       }

@@ -1,5 +1,14 @@
 /** URL normalization and validation for the sidebar address bar. */
 
+import type { SearchEngineId } from '../shared/protocol.ts'
+
+const SEARCH_TEMPLATES: Readonly<Record<SearchEngineId, string>> = {
+  bing: 'https://www.bing.com/search?q=',
+  google: 'https://www.google.com/search?q=',
+  baidu: 'https://www.baidu.com/s?wd=',
+  duckduckgo: 'https://duckduckgo.com/?q=',
+}
+
 const BLOCKED_SCHEMES = new Set([
   'file:',
   'javascript:',
@@ -22,7 +31,10 @@ export type NormalizeUrlResult =
  * Normalize user-entered address bar text into an HTTP(S) URL.
  * Rejects dangerous/internal browser schemes (`file:`, `javascript:`, `chrome:`, etc.).
  */
-export function normalizeAddressInput(raw: string): NormalizeUrlResult {
+export function normalizeAddressInput(
+  raw: string,
+  searchEngine: SearchEngineId = 'bing',
+): NormalizeUrlResult {
   const trimmed = raw.trim()
   if (trimmed.length === 0) {
     return { ok: false, reason: '请输入有效的网址或搜索关键词' }
@@ -58,7 +70,8 @@ export function normalizeAddressInput(raw: string): NormalizeUrlResult {
   }
 
   // Fallback: treat as search query
-  const searchUrl = `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`
+  const prefix = SEARCH_TEMPLATES[searchEngine] ?? SEARCH_TEMPLATES.bing
+  const searchUrl = `${prefix}${encodeURIComponent(trimmed)}`
   return { ok: true, url: searchUrl }
 }
 

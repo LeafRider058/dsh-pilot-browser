@@ -16,6 +16,7 @@ import {
 import { INSTALL_BROWSER_PATH } from '../../shared/protocol.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
+import { resolveHttpUrl } from '../transport-url.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
 import { StatusHudBar } from './StatusHudBar.tsx'
 import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
@@ -36,13 +37,6 @@ export interface PilotBrowserBodyProps {
   readonly sessionId: string
   readonly useTabInfo: () => TabInfoLike
 }
-
-const QUICK_SITES = [
-  { label: 'GitHub', url: 'https://github.com' },
-  { label: 'Bilibili', url: 'https://www.bilibili.com' },
-  { label: 'DeepSeek', url: 'https://chat.deepseek.com' },
-  { label: 'Example', url: 'https://example.com' },
-]
 
 function eventModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0)
@@ -91,13 +85,13 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         }
       },
       getInitialUrl: () => initialUrlRef.current,
-      onConnectedChange: (connected) => {
+      onConnectedChange: (connected, detail) => {
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
           connected,
           hud: connected
             ? prev.hud
-            : { ...prev.hud, label: '连接断开，正在重连…' },
+            : { ...prev.hud, label: detail || '连接断开，正在重连…' },
         }))
       },
       onAttached: (msg) => {
@@ -108,6 +102,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           hud: msg.hud,
           actionLog: msg.actionLog ?? prev.actionLog,
           browser: msg.browser,
+          settings: msg.settings ?? prev.settings,
           hostError: undefined,
         }))
       },
@@ -138,6 +133,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           ...prev,
           installState,
           ...(browser ? { browser } : {}),
+        }))
+      },
+      onSettingsUpdated: (settings) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          settings,
         }))
       },
       onHostError: (message) => {
@@ -260,8 +261,16 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     })
   }
 
+  const { navState, hud, actionLog, connected, browser, installState, settings, hostError } = snap
+  const hasUrl = Boolean(navState.url)
+  const displayError = navState.error || hostError
+  const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
+  const isAiWorking =
+    hud.phase === 'thinking' || hud.phase === 'observing' || hud.phase === 'acting' || hud.phase === 'navigating'
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (composingRef.current || e.nativeEvent.isComposing) return
+    if (e.key === 'Escape' && isAiWorking) return
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return
     if (e.key === 'Process' || e.key === 'Dead') return
     e.preventDefault()
@@ -291,13 +300,6 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     const text = e.clipboardData?.getData('text/plain')
     if (text) wsRef.current?.insertText(text)
   }
-
-  const { navState, hud, actionLog, connected, browser, installState, hostError } = snap
-  const hasUrl = Boolean(navState.url)
-  const displayError = navState.error || hostError
-  const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
-  const isAiWorking =
-    hud.phase === 'thinking' || hud.phase === 'observing' || hud.phase === 'acting' || hud.phase === 'navigating'
 
   return (
     <div className="dpb-root">
@@ -406,7 +408,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         </div>
       )}
 
-      <div ref={wrapRef} className="dpb-viewport-wrap" data-phase={hud.phase}>
+      <div ref={wrapRef} className="dpb-viewport-wrap" data-phase={settings.showStatusHud ? hud.phase : 'idle'}>
         <textarea
           ref={imeRef}
           className="dpb-ime-sink"
@@ -434,72 +436,53 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           onContextMenu={(e) => e.preventDefault()}
         />
 
-        <VirtualCursorOverlay
-          ref={cursorRef}
-          getRemoteViewport={() => remoteVpRef.current}
-        />
+        {settings.showVirtualCursor && (
+          <VirtualCursorOverlay
+            ref={cursorRef}
+            getRemoteViewport={() => remoteVpRef.current}
+          />
+        )}
 
-        {!hasUrl && (
+        {!hasUrl && browser && !browser.found && (
           <div className="dpb-overlay-center">
-            {browser && !browser.found ? (
-              <>
-                <p className="dpb-start-title">未检测到本机 Chromium 内核</p>
-                <p className="dpb-start-sub">
-                  点击下方按钮自动下载轻量 Chromium 内核，或安装 Chrome / Edge：
-                </p>
-                <button
-                  type="button"
-                  className="dpb-install-btn"
-                  disabled={installState?.status === 'installing'}
-                  onClick={() => {
-                    void fetch(INSTALL_BROWSER_PATH, { method: 'POST' })
-                  }}
-                >
-                  {installState?.status === 'installing'
-                    ? `正在下载 (${installState.percent}%)…`
-                    : '一键下载 Chromium 内核'}
-                </button>
-                {installState?.status === 'installing' && (
-                  <div className="dpb-install-progress">
-                    <div className="dpb-install-bar" style={{ width: `${installState.percent}%` }} />
-                  </div>
-                )}
-                {installState?.message && installState.status !== 'idle' && (
-                  <p className="dpb-install-msg">{installState.message}</p>
-                )}
-                <p className="dpb-start-sub">
-                  或手动在终端运行：<code>{browser.installCommand}</code>
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="dpb-start-title">Pilot Browser 侧边工作台</p>
-                <p className="dpb-start-sub">
-                  基于真实 Chromium 内核串流，无视 iframe 跨域限制。输入任意网址或点击下方快速入口开始浏览：
-                </p>
-                <div className="dpb-quick-chips">
-                  {QUICK_SITES.map((site) => (
-                    <button
-                      key={site.url}
-                      type="button"
-                      className="dpb-chip"
-                      onClick={() => wsRef.current?.navigate(site.url)}
-                    >
-                      {site.label}
-                    </button>
-                  ))}
-                </div>
-              </>
+            <p className="dpb-start-title">未检测到本机 Chromium 内核</p>
+            <p className="dpb-start-sub">
+              请安装 Chrome / Edge，或点击下方按钮自动下载 Chromium 内核：
+            </p>
+            <button
+              type="button"
+              className="dpb-install-btn"
+              disabled={installState?.status === 'installing'}
+              onClick={() => {
+                void fetch(resolveHttpUrl(INSTALL_BROWSER_PATH), { method: 'POST' })
+              }}
+            >
+              {installState?.status === 'installing'
+                ? `正在下载 (${installState.percent}%)…`
+                : '一键下载 Chromium 内核'}
+            </button>
+            {installState?.status === 'installing' && (
+              <div className="dpb-install-progress">
+                <div className="dpb-install-bar" style={{ width: `${installState.percent}%` }} />
+              </div>
             )}
+            {installState?.message && installState.status !== 'idle' && (
+              <p className="dpb-install-msg">{installState.message}</p>
+            )}
+            <p className="dpb-start-sub">
+              <code>{browser.installCommand}</code>
+            </p>
           </div>
         )}
 
-        <StatusHudBar
-          hud={hud}
-          actionLog={actionLog}
-          onTakeover={() => wsRef.current?.takeover()}
-          onResumeAi={() => wsRef.current?.resumeAi()}
-        />
+        {settings.showStatusHud && (
+          <StatusHudBar
+            hud={hud}
+            actionLog={actionLog}
+            onTakeover={() => wsRef.current?.takeover()}
+            onResumeAi={() => wsRef.current?.resumeAi()}
+          />
+        )}
       </div>
     </div>
   )

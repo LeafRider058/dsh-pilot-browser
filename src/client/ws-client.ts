@@ -12,20 +12,23 @@ import {
   type KeyEventKind,
   type MouseActionKind,
   type MouseButtonKind,
+  type PilotBrowserSettings,
 } from '../shared/protocol.ts'
+import { resolveWsUrl } from './transport-url.ts'
 
 export interface WsClientCallbacks {
   readonly sessionId: string
   readonly tabId: string
   readonly getViewport: () => { readonly width: number; readonly height: number; readonly dpr: number }
   readonly getInitialUrl: () => string | undefined
-  readonly onConnectedChange: (connected: boolean) => void
+  readonly onConnectedChange: (connected: boolean, detail?: string) => void
   readonly onAttached: (msg: Extract<HostMessage, { type: 'attached' }>) => void
   readonly onNavState: (msg: Extract<HostMessage, { type: 'nav_state' }>) => void
   readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
   readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
+  readonly onSettingsUpdated?: (settings: PilotBrowserSettings) => void
   readonly onHostError: (message: string) => void
   readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
 }
@@ -35,6 +38,7 @@ export class PilotBrowserWsClient {
   private disposed = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private backoffMs = 500
+  private reconnectAttempts = 0
   private decodingFrame = false
 
   constructor(private readonly cb: WsClientCallbacks) {
@@ -42,16 +46,18 @@ export class PilotBrowserWsClient {
   }
 
   private buildWsUrl(): string {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${window.location.host}${WS_PATH}`
+    return resolveWsUrl(WS_PATH)
   }
 
   private connect(): void {
     if (this.disposed) return
+    const wsUrl = this.buildWsUrl()
     let socket: WebSocket
     try {
-      socket = new WebSocket(this.buildWsUrl())
+      socket = new WebSocket(wsUrl)
     } catch {
+      this.reconnectAttempts += 1
+      this.cb.onConnectedChange(false, `无法建立 WebSocket 连接：${wsUrl}`)
       this.scheduleReconnect()
       return
     }
@@ -61,6 +67,7 @@ export class PilotBrowserWsClient {
     socket.onopen = () => {
       if (this.disposed || this.ws !== socket) return
       this.backoffMs = 500
+      this.reconnectAttempts = 0
       this.cb.onConnectedChange(true)
       const vp = this.cb.getViewport()
       this.send({
@@ -89,6 +96,7 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'cursor_event') this.cb.onCursorEvent?.(msg.cursor)
           else if (msg.type === 'action_log') this.cb.onActionLog?.(msg.entries)
           else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
+          else if (msg.type === 'settings_updated') this.cb.onSettingsUpdated?.(msg.settings)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
         } catch {
           // ignore malformed messages
@@ -98,7 +106,12 @@ export class PilotBrowserWsClient {
 
     socket.onclose = () => {
       if (this.ws === socket) this.ws = null
-      this.cb.onConnectedChange(false)
+      this.reconnectAttempts += 1
+      const detail =
+        this.reconnectAttempts >= 2
+          ? `无法连接 Host (${wsUrl})，正在重试…`
+          : '连接断开，正在重连…'
+      this.cb.onConnectedChange(false, detail)
       this.scheduleReconnect()
     }
 

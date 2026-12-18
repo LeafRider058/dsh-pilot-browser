@@ -71,7 +71,14 @@ export class AgentStatusTracker {
     const unsubs: Array<() => void> = []
 
     const add = (event: string, listener: (...args: any[]) => void): void => {
-      const unsub = bus.on!(event, listener, { global: true })
+      const safeListener = (...args: any[]): void => {
+        try {
+          listener(...args)
+        } catch {
+          // Never interfere with DSH agent-loop event dispatch or cancellation
+        }
+      }
+      const unsub = bus.on!(event, safeListener, { global: true })
       if (typeof unsub === 'function') unsubs.push(unsub)
     }
 

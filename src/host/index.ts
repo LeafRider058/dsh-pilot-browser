@@ -3,13 +3,22 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
-import { INSTALL_BROWSER_PATH, STATUS_PATH, WS_PATH, type ClientMessage, type HostMessage } from '../shared/protocol.ts'
+import {
+  INSTALL_BROWSER_PATH,
+  SETTINGS_PATH,
+  STATUS_PATH,
+  WS_PATH,
+  type ClientMessage,
+  type HostMessage,
+  type PilotBrowserSettings,
+} from '../shared/protocol.ts'
 import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-tracker.ts'
 import { BrowserInstaller } from './browser-installer.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 import { checkLocalAccess, parseExtraOrigins, refuseUpgrade } from './local-auth.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
+import { SettingsStore } from './settings-store.ts'
 
 export const name = 'pilot-browser'
 export const inject = ['webServer']
@@ -47,9 +56,37 @@ function sendJson(ws: WebSocket, msg: HostMessage): void {
   }
 }
 
+function readJsonBody(req: IncomingMessage, maxBytes = 32 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim()
+        resolve(text ? (JSON.parse(text) as Record<string, unknown>) : {})
+      } catch (err) {
+        reject(err)
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
 export function apply(ctx: HostContextLike): void {
-  const manager = new BrowserSessionManager()
-  const installer = new BrowserInstaller()
+  const settingsStore = new SettingsStore()
+  const manager = new BrowserSessionManager(settingsStore)
+  const installer = new BrowserInstaller({
+    detector: () => manager.detectBrowser(),
+  })
   const tracker = new AgentStatusTracker(manager)
   const disposeTracker = tracker.attach(ctx)
   const allowedOrigins = parseExtraOrigins(process.env.DSH_PILOT_BROWSER_ALLOWED_ORIGINS)
@@ -57,6 +94,13 @@ export function apply(ctx: HostContextLike): void {
   const alive = new WeakMap<WebSocket, boolean>()
   const tabSockets = new Map<string, WebSocket>()
   const sessionSubscribers = new Map<string, Set<WebSocket>>()
+
+  const disposeSettingsSub = settingsStore.subscribe((next, prev) => {
+    void manager.applySettings(next, prev)
+    for (const client of wss.clients) {
+      sendJson(client, { type: 'settings_updated', settings: next })
+    }
+  })
 
   const disposeInstallerSub = installer.subscribe((install, browser) => {
     for (const client of wss.clients) {
@@ -186,9 +230,11 @@ export function apply(ctx: HostContextLike): void {
               hud: tab.hud,
               browser: manager.detectBrowser(),
               actionLog: tab.actionLog,
+              settings: settingsStore.get(),
             })
-            if (msg.initialUrl && !tab.navState.url) {
-              await manager.navigate(tab, msg.initialUrl)
+            const targetUrl = msg.initialUrl || (!tab.navState.url ? settingsStore.get().homepage : '')
+            if (targetUrl && !tab.navState.url) {
+              await manager.navigate(tab, targetUrl)
             } else {
               await tab.screencast.setVisible(true)
               await tab.screencast.captureSnapshotFrame()
@@ -282,11 +328,12 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        version: '0.1.0',
+        version: '0.1.1',
         phase: 4,
         toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
         install: installer.getState(),
+        settings: settingsStore.get(),
         runtime: manager.stats(),
       }
       res.writeHead(200, {
@@ -294,6 +341,47 @@ export function apply(ctx: HostContextLike): void {
         'cache-control': 'no-store',
       })
       res.end(JSON.stringify(payload))
+    },
+  })
+
+  const disposeSettingsRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: SETTINGS_PATH,
+    auth: 'anonymous',
+    handler: async (req, res) => {
+      const access = checkLocalAccess(req, allowedOrigins)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      if (req.method === 'PUT' || req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req)
+          const next = body.reset === true
+            ? settingsStore.reset()
+            : settingsStore.update(body as Partial<PilotBrowserSettings>)
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify({ settings: next, browser: manager.detectBrowser(), install: installer.getState() }))
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: message }))
+        }
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(JSON.stringify({
+        settings: settingsStore.get(),
+        browser: manager.detectBrowser(),
+        install: installer.getState(),
+      }))
     },
   })
 
@@ -367,6 +455,7 @@ export function apply(ctx: HostContextLike): void {
 
   ctx.effect(() => async () => {
     clearInterval(heartbeat)
+    disposeSettingsSub()
     disposeInstallerSub()
     installer.dispose()
     disposeTracker()
@@ -375,6 +464,7 @@ export function apply(ctx: HostContextLike): void {
     disposeTools = null
     sessionSubscribers.clear()
     disposeUpgrade()
+    disposeSettingsRoute()
     disposeInstallRoute()
     disposeStatus()
     for (const client of wss.clients) {

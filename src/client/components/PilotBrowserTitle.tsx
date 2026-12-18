@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore, type ReactNode } from 'react'
 import { getTabSnapshot, subscribeTabStore } from '../tab-store.ts'
+import { PilotBrowserIcon } from './PilotBrowserIcon.tsx'
 
 export interface PilotBrowserTitleProps {
   readonly useTabInfo: () => {
@@ -19,11 +20,7 @@ export function PilotBrowserTitle({ useTabInfo }: PilotBrowserTitleProps): React
 
   return (
     <span className="dpb-title-wrap">
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
-        <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.3" />
-        <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="currentColor" strokeWidth="1.1" />
-        <path d="M2.3 8h11.4" stroke="currentColor" strokeWidth="1.1" />
-      </svg>
+      <PilotBrowserIcon size={14} />
       <span className="dpb-title-text">{label}</span>
     </span>
   )

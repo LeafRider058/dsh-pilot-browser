@@ -15,7 +15,13 @@ import { detectLocalBrowser } from '../src/host/browser-detect.ts'
 import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
+import { checkLocalAccess } from '../src/host/local-auth.ts'
+import { SettingsStore } from '../src/host/settings-store.ts'
+import { abortReasonOf, raceWithSignal } from '../src/host/abort-utils.ts'
+import { resolveHttpUrl, resolveWsUrl } from '../src/client/transport-url.ts'
 import { apply as applyHost } from '../lib/index.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = dirname(here)
@@ -147,10 +153,11 @@ test('built lib/client.js loads via __ModuleLoader__ and registers DSH sidebar s
   assert.equal(registeredTabs.length, 1)
   assert.equal(registeredTabs[0].id, 'dsh-pilot-browser')
   assert.equal(registeredTabs[0].kind, 'pilot-browser')
-  assert.equal(registeredSlots.length, 2)
+  assert.equal(typeof registeredTabs[0].guide?.[0]?.icon, 'function')
+  assert.equal(registeredSlots.length, 4)
   assert.deepEqual(
     registeredSlots.map((s) => s.opts.name),
-    ['sidebar.right.pane.tab', 'sidebar.right.pane.tab.title'],
+    ['sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', 'settings.section', 'settings.section.icon'],
   )
 
   for (const dispose of disposers) dispose()
@@ -304,4 +311,72 @@ test('market/index.json is valid Format 1 and matches package.json version', () 
   assert.equal(idx.plugins[0].name, pkg.name)
   assert.equal(idx.plugins[0].versions[0].version, pkg.version)
   assert.equal(idx.plugins[0].versions[0].source.type, 'npm')
+})
+
+test('resolveWsUrl and resolveHttpUrl handle DSH Desktop dsh-app:// and Web origins', () => {
+  const prevTransport = globalThis.__DSH_TRANSPORT__
+  const prevDoc = globalThis.document
+  try {
+    globalThis.document = { baseURI: 'dsh-app://app/' }
+    globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:41234/' }
+    assert.equal(resolveWsUrl('/pilot-browser/ws'), 'ws://127.0.0.1:41234/pilot-browser/ws')
+    assert.equal(resolveHttpUrl('/api/dsh-pilot-browser/settings'), 'dsh-app://app/api/dsh-pilot-browser/settings')
+
+    globalThis.__DSH_TRANSPORT__ = undefined
+    globalThis.document = { baseURI: 'http://127.0.0.1:3000/' }
+    assert.equal(resolveWsUrl('/pilot-browser/ws'), 'ws://127.0.0.1:3000/pilot-browser/ws')
+    assert.equal(resolveHttpUrl('/api/dsh-pilot-browser/settings'), 'http://127.0.0.1:3000/api/dsh-pilot-browser/settings')
+  } finally {
+    globalThis.__DSH_TRANSPORT__ = prevTransport
+    globalThis.document = prevDoc
+  }
+})
+
+test('checkLocalAccess admits DSH Desktop dsh-app://app and rejects foreign origins', () => {
+  const mkReq = (origin) => ({
+    socket: { remoteAddress: '127.0.0.1' },
+    headers: origin === undefined ? {} : { origin },
+  })
+  assert.equal(checkLocalAccess(mkReq(undefined)).ok, true)
+  assert.equal(checkLocalAccess(mkReq('dsh-app://app')).ok, true)
+  assert.equal(checkLocalAccess(mkReq('http://127.0.0.1:3000')).ok, true)
+  assert.equal(checkLocalAccess(mkReq('https://evil.example')).ok, false)
+})
+
+test('SettingsStore persists, clamps, and resets settings cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dpb-settings-'))
+  try {
+    const file = join(dir, 'settings.json')
+    const store = new SettingsStore(file)
+    assert.equal(store.get().homepage, 'https://www.bing.com')
+    const updated = store.update({
+      homepage: 'github.com',
+      searchEngine: 'google',
+      screencastQuality: 120,
+      showVirtualCursor: false,
+    })
+    assert.equal(updated.homepage, 'https://github.com/')
+    assert.equal(updated.searchEngine, 'google')
+    assert.equal(updated.screencastQuality, 95)
+    assert.equal(updated.showVirtualCursor, false)
+
+    const reloaded = new SettingsStore(file)
+    assert.equal(reloaded.get().homepage, 'https://github.com/')
+    assert.equal(reloaded.get().screencastQuality, 95)
+
+    const reset = reloaded.reset()
+    assert.equal(reset.homepage, 'https://www.bing.com/')
+    assert.equal(reset.showVirtualCursor, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('abortReasonOf & raceWithSignal preserve DSH plain AgentCancelCause object verbatim', async () => {
+  const ac = new AbortController()
+  const cause = { kind: 'user' }
+  const p = raceWithSignal(new Promise(() => {}), ac.signal)
+  setTimeout(() => ac.abort(cause), 20)
+  await assert.rejects(p, (err) => err === cause)
+  assert.equal(abortReasonOf(ac.signal), cause)
 })

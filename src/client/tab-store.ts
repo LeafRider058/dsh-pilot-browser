@@ -1,11 +1,13 @@
 /** Lightweight external store shared between PilotBrowserBody and PilotBrowserTitle. */
 
-import type {
-  ActionLogEntry,
-  BrowserDetectResult,
-  BrowserInstallState,
-  HudState,
-  TabNavState,
+import {
+  DEFAULT_PILOT_SETTINGS,
+  type ActionLogEntry,
+  type BrowserDetectResult,
+  type BrowserInstallState,
+  type HudState,
+  type PilotBrowserSettings,
+  type TabNavState,
 } from '../shared/protocol.ts'
 
 export interface ClientTabSnapshot {
@@ -15,6 +17,7 @@ export interface ClientTabSnapshot {
   readonly connected: boolean
   readonly browser?: BrowserDetectResult
   readonly installState?: BrowserInstallState
+  readonly settings: PilotBrowserSettings
   readonly hostError?: string
 }
 
@@ -33,6 +36,7 @@ const DEFAULT_SNAPSHOT: ClientTabSnapshot = {
   },
   actionLog: [],
   connected: false,
+  settings: DEFAULT_PILOT_SETTINGS,
 }
 
 const snapshots = new Map<string, ClientTabSnapshot>()

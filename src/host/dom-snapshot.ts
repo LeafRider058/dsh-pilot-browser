@@ -1,6 +1,7 @@
 /** ARIA/DOM interactive element snapshot engine with [e1]..[eN] ref mapping and live bounding boxes. */
 
 import type { ElementBBox } from '../shared/protocol.ts'
+import { raceWithSignal } from './abort-utils.ts'
 import type { ManagedTab } from './browser-session-manager.ts'
 
 export interface SnapshotRefTarget {
@@ -47,12 +48,13 @@ interface RawEvaluateSnapshot {
 
 export async function capturePageSnapshot(
   tab: ManagedTab,
-  options?: { readonly maxElements?: number; readonly maxSummaryChars?: number },
+  options?: { readonly maxElements?: number; readonly maxSummaryChars?: number; readonly signal?: AbortSignal },
 ): Promise<PageSnapshotResult> {
   const maxElements = Math.max(10, Math.min(250, options?.maxElements ?? 120))
   const maxSummaryChars = Math.max(500, Math.min(8000, options?.maxSummaryChars ?? 3000))
 
-  const raw = await tab.page.evaluate(
+  const raw = await raceWithSignal(
+    tab.page.evaluate(
     ({ limit, summaryCap }) => {
       // Clear previous ref markers
       for (const prev of document.querySelectorAll('[data-dpb-ref]')) {
@@ -218,6 +220,8 @@ export async function capturePageSnapshot(
       }
     },
     { limit: maxElements, summaryCap: maxSummaryChars },
+  ),
+    options?.signal,
   )
 
   tab.refMap.clear()
@@ -261,13 +265,18 @@ export async function capturePageSnapshot(
 /**
  * Resolve a `[ref]` target to live viewport coordinates, scrolling into view if needed.
  */
-export async function resolveRefTarget(tab: ManagedTab, ref: string): Promise<SnapshotRefTarget | null> {
+export async function resolveRefTarget(
+  tab: ManagedTab,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<SnapshotRefTarget | null> {
   const cleanRef = ref.trim().replace(/^\[|\]$/g, '')
   const cached = tab.refMap.get(cleanRef)
   if (!cached) return null
 
   try {
-    const live = await tab.page.evaluate((targetRef) => {
+    const live = await raceWithSignal(
+      tab.page.evaluate((targetRef) => {
       const el = document.querySelector(`[data-dpb-ref="${targetRef}"]`)
       if (!el) return null
       let rect = el.getBoundingClientRect()
@@ -285,7 +294,9 @@ export async function resolveRefTarget(tab: ManagedTab, ref: string): Promise<Sn
         cx: Math.round(rect.left + rect.width / 2),
         cy: Math.round(rect.top + rect.height / 2),
       }
-    }, cleanRef)
+    }, cleanRef),
+      signal,
+    )
 
     if (!live) return cached
     const updated: SnapshotRefTarget = {

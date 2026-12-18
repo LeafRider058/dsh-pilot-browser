@@ -1,18 +1,17 @@
 /** Host-side AI virtual pointer orchestrator: drives background CDP inputs & broadcasts cursor events. */
 
 import type { ElementBBox, MouseButtonKind } from '../shared/protocol.ts'
+import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import type { BrowserSessionManager, ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 
 export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve()
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
-  }
+  throwIfAborted(signal)
   return new Promise((resolve, reject) => {
     const onAbort = (): void => {
       clearTimeout(timer)
-      reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'))
+      reject(abortReasonOf(signal))
     }
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort)
@@ -59,22 +58,32 @@ export async function aiClick(
     button,
   })
 
-  await dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.x, y: opts.y }, tab.viewport)
+  await raceWithSignal(
+    dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.x, y: opts.y }, tab.viewport),
+    opts.signal,
+  )
   for (let i = 1; i <= clickCount; i += 1) {
-    await dispatchMouseEvent(
-      tab.cdp,
-      { type: 'mouse', action: 'down', x: opts.x, y: opts.y, button, clickCount: i },
-      tab.viewport,
+    throwIfAborted(opts.signal)
+    await raceWithSignal(
+      dispatchMouseEvent(
+        tab.cdp,
+        { type: 'mouse', action: 'down', x: opts.x, y: opts.y, button, clickCount: i },
+        tab.viewport,
+      ),
+      opts.signal,
     )
-    await dispatchMouseEvent(
-      tab.cdp,
-      { type: 'mouse', action: 'up', x: opts.x, y: opts.y, button, clickCount: i },
-      tab.viewport,
+    await raceWithSignal(
+      dispatchMouseEvent(
+        tab.cdp,
+        { type: 'mouse', action: 'up', x: opts.x, y: opts.y, button, clickCount: i },
+        tab.viewport,
+      ),
+      opts.signal,
     )
   }
 
   await sleepWithSignal(90, opts.signal)
-  await tab.screencast.captureSnapshotFrame()
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }
 
@@ -100,9 +109,12 @@ export async function aiHover(
     durationMs: 200,
   })
   await sleepWithSignal(200, opts.signal)
-  await dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.x, y: opts.y }, tab.viewport)
+  await raceWithSignal(
+    dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.x, y: opts.y }, tab.viewport),
+    opts.signal,
+  )
   await sleepWithSignal(60, opts.signal)
-  await tab.screencast.captureSnapshotFrame()
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }
 
@@ -139,22 +151,34 @@ export async function aiType(
   })
 
   if (opts.clear) {
-    await tab.page.keyboard.press('Control+A').catch(() => undefined)
-    await dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyDown', key: 'Backspace', code: 'Backspace' })
-    await dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyUp', key: 'Backspace', code: 'Backspace' })
+    await raceWithSignal(tab.page.keyboard.press('Control+A').catch(() => undefined), opts.signal)
+    await raceWithSignal(
+      dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyDown', key: 'Backspace', code: 'Backspace' }),
+      opts.signal,
+    )
+    await raceWithSignal(
+      dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyUp', key: 'Backspace', code: 'Backspace' }),
+      opts.signal,
+    )
   }
 
-  await dispatchInsertText(tab.cdp, opts.text)
+  await raceWithSignal(dispatchInsertText(tab.cdp, opts.text), opts.signal)
 
   if (opts.submit) {
-    await dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyDown', key: 'Enter', code: 'Enter' })
-    await dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyUp', key: 'Enter', code: 'Enter' })
+    await raceWithSignal(
+      dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyDown', key: 'Enter', code: 'Enter' }),
+      opts.signal,
+    )
+    await raceWithSignal(
+      dispatchKeyEvent(tab.cdp, { type: 'key', action: 'keyUp', key: 'Enter', code: 'Enter' }),
+      opts.signal,
+    )
     await sleepWithSignal(150, opts.signal)
   } else {
     await sleepWithSignal(80, opts.signal)
   }
 
-  await tab.screencast.captureSnapshotFrame()
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }
 
@@ -188,19 +212,25 @@ export async function aiScroll(
     durationMs: 120,
   })
 
-  await dispatchMouseEvent(
-    tab.cdp,
-    { type: 'mouse', action: 'wheel', x, y, deltaX, deltaY },
-    tab.viewport,
+  await raceWithSignal(
+    dispatchMouseEvent(
+      tab.cdp,
+      { type: 'mouse', action: 'wheel', x, y, deltaX, deltaY },
+      tab.viewport,
+    ),
+    opts.signal,
   )
   await sleepWithSignal(150, opts.signal)
-  await tab.screencast.captureSnapshotFrame()
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
 
-  const scroll = await tab.page.evaluate(() => ({
-    scrollX: Math.round(window.scrollX),
-    scrollY: Math.round(window.scrollY),
-    maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
-  }))
+  const scroll = await raceWithSignal(
+    tab.page.evaluate(() => ({
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY),
+      maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
+    })),
+    opts.signal,
+  )
 
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
   return scroll
@@ -218,8 +248,8 @@ export async function aiPress(
     y: tab.cursorPos.y,
     label: `⌨ ${opts.key}`,
   })
-  await tab.page.keyboard.press(opts.key)
+  await raceWithSignal(tab.page.keyboard.press(opts.key), opts.signal)
   await sleepWithSignal(100, opts.signal)
-  await tab.screencast.captureSnapshotFrame()
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { WebSocket } from 'ws'
 import { apply } from '../lib/index.js'
-import { decodeScreencastFrame, STATUS_PATH, WS_PATH } from '../src/shared/protocol.ts'
+import { decodeScreencastFrame, SETTINGS_PATH, STATUS_PATH, WS_PATH } from '../src/shared/protocol.ts'
 
 function waitFor(predicate, timeoutMs = 15_000, label = 'condition') {
   return new Promise((resolve, reject) => {
@@ -114,8 +114,16 @@ try {
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
   console.log(`[smoke] detected browser: ${statusJson.browser.source} (${statusJson.browser.executablePath})`)
 
-  // 2. Connect WS and attach
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`)
+  // 1b. Check GET & PUT /api/dsh-pilot-browser/settings
+  const getSettingsRes = await fetch(`${origin}${SETTINGS_PATH}`)
+  assert.equal(getSettingsRes.status, 200)
+  const getSettingsJson = await getSettingsRes.json()
+  assert.equal(typeof getSettingsJson.settings.homepage, 'string')
+
+  // 2. Connect WS with DSH Desktop Origin `dsh-app://app` and attach
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`, {
+    headers: { origin: 'dsh-app://app' },
+  })
   ws.binaryType = 'arraybuffer'
 
   let attachedMsg = null

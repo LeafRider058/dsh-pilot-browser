@@ -219,6 +219,18 @@ try {
   const humanRes = await runTool('pilot_browser_request_human', { reason: '请完成登录验证' })
   assert.equal(humanRes.status, 'waiting_human')
 
+  // 12. Emergency Stop cancellation: abort({ kind: 'user' }) must reject immediately with exact reason
+  const cancelAc = new AbortController()
+  const cancelCause = { kind: 'user' }
+  const waitDef = tools.get('pilot_browser_wait')
+  const tCancel0 = Date.now()
+  setTimeout(() => cancelAc.abort(cancelCause), 100)
+  await assert.rejects(
+    waitDef.execute({ ms: 10_000 }, { signal: cancelAc.signal, agent: { session: { id: 'ai-smoke-session' } } }),
+    (err) => err === cancelCause,
+  )
+  assert.ok(Date.now() - tCancel0 < 1500, 'emergency stop cancellation must settle immediately')
+
   // Verify WS received cursor_events, hud_phases, and screencast frames
   await new Promise((r) => setTimeout(r, 150))
   const actions = new Set(cursorEvents.map((c) => c.action))

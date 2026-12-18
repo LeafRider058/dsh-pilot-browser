@@ -6,6 +6,7 @@ import { encodeScreencastFrame, FRAME_FORMAT_JPEG } from '../shared/protocol.ts'
 export interface ScreencastOptions {
   readonly cdp: CDPSession
   readonly getViewport: () => { readonly width: number; readonly height: number }
+  readonly getQuality?: () => number
   readonly onFrame: (encodedFrame: Uint8Array) => void
 }
 
@@ -15,6 +16,7 @@ const ACK_TIMEOUT_MS = 500
 export class ScreencastController {
   private readonly cdp: CDPSession
   private readonly getViewport: () => { readonly width: number; readonly height: number }
+  private readonly getQuality: () => number
   private readonly onFrame: (encodedFrame: Uint8Array) => void
 
   private running = false
@@ -56,6 +58,7 @@ export class ScreencastController {
   constructor(options: ScreencastOptions) {
     this.cdp = options.cdp
     this.getViewport = options.getViewport
+    this.getQuality = options.getQuality ?? (() => 80)
     this.onFrame = options.onFrame
     this.cdp.on('Page.screencastFrame', this.handleScreencastFrame)
   }
@@ -64,11 +67,12 @@ export class ScreencastController {
     if (this.disposed || !this.visible) return
     if (this.running) return
     const vp = this.getViewport()
+    const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
     this.running = true
     try {
       await this.cdp.send('Page.startScreencast', {
         format: 'jpeg',
-        quality: 80,
+        quality,
         maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
         maxHeight: Math.max(240, Math.min(1440, Math.round(vp.height))),
         everyNthFrame: 1,
@@ -123,9 +127,10 @@ export class ScreencastController {
   async captureSnapshotFrame(): Promise<void> {
     if (this.disposed || !this.visible) return
     try {
+      const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
       const res = await this.cdp.send('Page.captureScreenshot', {
         format: 'jpeg',
-        quality: 80,
+        quality,
       }) as { data?: string }
       if (!res?.data || this.disposed) return
       this.seq += 1

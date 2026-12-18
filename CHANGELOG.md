@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-pilot-browser` will be documented in this file.
 
+## [0.1.1] - 2026-12-18
+
+### Fixed
+- **修复 DSH Desktop 连接失败问题**：前端 WebSocket 地址优先通过 `globalThis.__DSH_TRANSPORT__.streamBaseUrl` 解析（兼容 `dsh-app://app/`），HTTP 请求保持同源 `document.baseURI`，Host 端 `checkLocalAccess` 放行 `dsh-app:` 协议来源。
+- **修复无法紧急停止 DSH 任务问题**：引入 `abortReasonOf` 与 `raceWithSignal`，完整保留 DSH `AgentCancelCause` 对象并在中止时立即中断 `page.goto` / `wait` / `snapshot` / 虚拟鼠标动画；AI 运行时不吞掉 `Escape` 键。
+
+### Added
+- **直出浏览器界面与原生图标**：移除空白引导文案与快捷芯片，打开标签页直接加载默认主页，并在侧边栏引导页、标签标题与设置页添加原生 SVG 图标。
+- **DSH 设置页专属栏目**：注册 `settings.section` (`id: "pilot-browser"`)，支持配置默认主页、搜索引擎、自定义浏览器路径、代理服务器、画面清晰度及交互动效开关，并持久化至 `${DSH_HOME}/pilot-browser/settings.json`。
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

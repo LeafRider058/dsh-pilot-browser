@@ -1,18 +1,22 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
-import type {
-  ActionLogEntry,
-  ActionLogKind,
-  BrowserDetectResult,
-  ControlMode,
-  CursorEventPayload,
-  HudState,
-  TabNavState,
+import {
+  DEFAULT_PILOT_SETTINGS,
+  type ActionLogEntry,
+  type ActionLogKind,
+  type BrowserDetectResult,
+  type ControlMode,
+  type CursorEventPayload,
+  type HudState,
+  type PilotBrowserSettings,
+  type TabNavState,
 } from '../shared/protocol.ts'
+import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
+import type { SettingsStore } from './settings-store.ts'
 import { extractHostLabel, normalizeAddressInput } from './url-utils.ts'
 
 export interface ManagedTab {
@@ -52,65 +56,104 @@ export class BrowserSessionManager {
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly tabs = new Map<string, ManagedTab>()
   private readonly activeTabBySession = new Map<string, string>()
+  private readonly settingsStore?: SettingsStore
   private actionSeq = 0
   private disposed = false
   onRevealTab?: (sessionId: string, tabId: string, url?: string) => void
 
-  detectBrowser(): BrowserDetectResult {
-    return detectLocalBrowser()
+  constructor(settingsStore?: SettingsStore) {
+    this.settingsStore = settingsStore
   }
 
-  private async ensureBrowser(): Promise<Browser> {
+  getSettings(): PilotBrowserSettings {
+    return this.settingsStore?.get() ?? DEFAULT_PILOT_SETTINGS
+  }
+
+  detectBrowser(): BrowserDetectResult {
+    return detectLocalBrowser(this.getSettings().executablePath)
+  }
+
+  async applySettings(next: PilotBrowserSettings, prev: PilotBrowserSettings): Promise<void> {
+    if (next.executablePath !== prev.executablePath || next.proxyServer !== prev.proxyServer) {
+      for (const tab of [...this.tabs.values()]) {
+        await tab.screencast.dispose().catch(() => undefined)
+        if (!tab.page.isClosed()) await tab.page.close().catch(() => undefined)
+      }
+      this.tabs.clear()
+      for (const ctx of [...this.contexts.values()]) {
+        await ctx.close().catch(() => undefined)
+      }
+      this.contexts.clear()
+      if (this.browser) {
+        await this.browser.close().catch(() => undefined)
+        this.browser = null
+      }
+      return
+    }
+    if (next.screencastQuality !== prev.screencastQuality) {
+      for (const tab of this.tabs.values()) {
+        tab.screencast.scheduleRestart()
+      }
+    }
+  }
+
+  private async ensureBrowser(signal?: AbortSignal): Promise<Browser> {
+    throwIfAborted(signal)
     if (this.disposed) {
       throw new Error('BrowserSessionManager has been disposed')
     }
     if (this.browser && this.browser.isConnected()) {
       return this.browser
     }
-    if (this.launching) {
-      return this.launching
-    }
-    this.launching = (async () => {
-      const detected = this.detectBrowser()
-      if (!detected.found || !detected.executablePath) {
-        throw new Error(`未检测到本机 Chrome/Edge/Chromium，请先安装：${detected.installCommand}`)
-      }
-      const browser = await chromium.launch({
-        executablePath: detected.executablePath,
-        headless: true,
-        args: [
-          '--disable-blink-features=AutomationControlled',
-          '--no-first-run',
-          '--no-default-browser-check',
-        ],
-      })
-      browser.on('disconnected', () => {
-        if (this.browser === browser) {
-          this.browser = null
+    if (!this.launching) {
+      this.launching = (async () => {
+        const settings = this.getSettings()
+        const detected = this.detectBrowser()
+        if (!detected.found || !detected.executablePath) {
+          throw new Error(`未检测到本机 Chrome/Edge/Chromium，请先安装：${detected.installCommand}`)
         }
-        this.contexts.clear()
-        this.tabs.clear()
-      })
-      this.browser = browser
-      return browser
-    })()
-
-    try {
-      return await this.launching
-    } finally {
-      this.launching = null
+        const proxy = settings.proxyServer.trim()
+        const browser = await chromium.launch({
+          executablePath: detected.executablePath,
+          headless: true,
+          ...(proxy ? { proxy: { server: proxy } } : {}),
+          args: [
+            '--disable-blink-features=AutomationControlled',
+            '--no-first-run',
+            '--no-default-browser-check',
+          ],
+        })
+        browser.on('disconnected', () => {
+          if (this.browser === browser) {
+            this.browser = null
+          }
+          this.contexts.clear()
+          this.tabs.clear()
+        })
+        this.browser = browser
+        return browser
+      })()
+      this.launching.finally(() => {
+        this.launching = null
+      }).catch(() => undefined)
     }
+
+    return raceWithSignal(this.launching, signal)
   }
 
-  private async ensureContext(sessionId: string): Promise<BrowserContext> {
+  private async ensureContext(sessionId: string, signal?: AbortSignal): Promise<BrowserContext> {
+    throwIfAborted(signal)
     const existing = this.contexts.get(sessionId)
     if (existing) return existing
-    const browser = await this.ensureBrowser()
-    const context = await browser.newContext({
-      viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
-      deviceScaleFactor: 1,
-      ignoreHTTPSErrors: true,
-    })
+    const browser = await this.ensureBrowser(signal)
+    const context = await raceWithSignal(
+      browser.newContext({
+        viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
+        deviceScaleFactor: 1,
+        ignoreHTTPSErrors: true,
+      }),
+      signal,
+    )
     context.on('close', () => {
       this.contexts.delete(sessionId)
     })
@@ -122,7 +165,9 @@ export class BrowserSessionManager {
     sessionId: string,
     tabId: string,
     viewport?: { width?: number; height?: number; dpr?: number },
+    signal?: AbortSignal,
   ): Promise<ManagedTab> {
+    throwIfAborted(signal)
     const key = `${sessionId}:${tabId}`
     const existing = this.tabs.get(key)
     if (existing && !existing.page.isClosed()) {
@@ -133,16 +178,17 @@ export class BrowserSessionManager {
     }
 
     const vp = clampViewport(viewport?.width, viewport?.height, viewport?.dpr)
-    const context = await this.ensureContext(sessionId)
-    const page = await context.newPage()
-    await page.setViewportSize({ width: vp.width, height: vp.height })
-    const cdp = await context.newCDPSession(page)
+    const context = await this.ensureContext(sessionId, signal)
+    const page = await raceWithSignal(context.newPage(), signal)
+    await raceWithSignal(page.setViewportSize({ width: vp.width, height: vp.height }), signal)
+    const cdp = await raceWithSignal(context.newCDPSession(page), signal)
 
     let managed!: ManagedTab
 
     const screencast = new ScreencastController({
       cdp,
       getViewport: () => ({ width: managed.viewport.width, height: managed.viewport.height }),
+      getQuality: () => this.getSettings().screencastQuality,
       onFrame: (frame) => {
         managed.onFrame?.(frame)
       },
@@ -272,13 +318,13 @@ export class BrowserSessionManager {
     return undefined
   }
 
-  async ensureActiveTab(sessionId: string, tabId?: string): Promise<ManagedTab> {
+  async ensureActiveTab(sessionId: string, tabId?: string, signal?: AbortSignal): Promise<ManagedTab> {
     if (tabId) {
-      return this.ensureTab(sessionId, tabId)
+      return this.ensureTab(sessionId, tabId, undefined, signal)
     }
     const active = this.getActiveTab(sessionId)
     if (active) return active
-    return this.ensureTab(sessionId, 'pilot-main')
+    return this.ensureTab(sessionId, 'pilot-main', undefined, signal)
   }
 
   setActiveTab(sessionId: string, tabId: string): ManagedTab | undefined {
@@ -359,7 +405,7 @@ export class BrowserSessionManager {
   waitIfPaused(tab: ManagedTab, signal?: AbortSignal): Promise<void> {
     if (!tab.pausedByUser) return Promise.resolve()
     if (signal?.aborted) {
-      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+      return Promise.reject(abortReasonOf(signal))
     }
     return new Promise((resolve, reject) => {
       const wake = (): void => {
@@ -368,7 +414,7 @@ export class BrowserSessionManager {
       }
       const onAbort = (): void => {
         tab.resumeWaiters.delete(wake)
-        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'))
+        reject(abortReasonOf(signal))
       }
       tab.resumeWaiters.add(wake)
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -392,8 +438,9 @@ export class BrowserSessionManager {
     tab.onHudState?.(tab.hud)
   }
 
-  async navigate(tab: ManagedTab, rawInput: string): Promise<void> {
-    const normalized = normalizeAddressInput(rawInput)
+  async navigate(tab: ManagedTab, rawInput: string, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal)
+    const normalized = normalizeAddressInput(rawInput, this.getSettings().searchEngine)
     if (!normalized.ok) {
       tab.navState = { ...tab.navState, loading: false, error: normalized.reason }
       tab.onNavState?.(tab.navState)
@@ -406,8 +453,14 @@ export class BrowserSessionManager {
     this.setHud(tab, 'navigating', `正在打开 ${hostLabel}…`)
 
     try {
-      await tab.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
-      await tab.screencast.captureSnapshotFrame()
+      await raceWithSignal(
+        tab.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+        signal,
+        () => {
+          void tab.cdp.send('Page.stopLoading').catch(() => undefined)
+        },
+      )
+      await raceWithSignal(tab.screencast.captureSnapshotFrame(), signal)
       const title = await tab.page.title().catch(() => '')
       const hist = await tab.cdp.send('Page.getNavigationHistory').catch(() => null) as {
         currentIndex: number
@@ -423,6 +476,12 @@ export class BrowserSessionManager {
       tab.onNavState?.(tab.navState)
       this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
     } catch (err) {
+      if (signal?.aborted) {
+        tab.navState = { ...tab.navState, loading: false }
+        tab.onNavState?.(tab.navState)
+        this.setHud(tab, 'idle', '操作已取消')
+        throw err
+      }
       const msg = err instanceof Error ? err.message : String(err)
       tab.navState = { ...tab.navState, loading: false, error: `加载失败：${msg}` }
       tab.onNavState?.(tab.navState)

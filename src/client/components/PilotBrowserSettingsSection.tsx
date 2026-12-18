@@ -1,0 +1,261 @@
+/** Dedicated DSH Settings section for dsh-pilot-browser. */
+
+import { useCallback, useEffect, useState, type ReactNode, type SyntheticEvent } from 'react'
+import {
+  DEFAULT_PILOT_SETTINGS,
+  INSTALL_BROWSER_PATH,
+  SETTINGS_PATH,
+  type BrowserDetectResult,
+  type BrowserInstallState,
+  type PilotBrowserSettings,
+  type SearchEngineId,
+} from '../../shared/protocol.ts'
+import { ensureStyles } from '../styles.ts'
+import { resolveHttpUrl } from '../transport-url.ts'
+
+interface SettingsApiResponse {
+  readonly settings: PilotBrowserSettings
+  readonly browser: BrowserDetectResult
+  readonly install: BrowserInstallState
+  readonly error?: string
+}
+
+export function PilotBrowserSettingsSection(): ReactNode {
+  ensureStyles()
+  const [settings, setSettings] = useState<PilotBrowserSettings>(DEFAULT_PILOT_SETTINGS)
+  const [browser, setBrowser] = useState<BrowserDetectResult | null>(null)
+  const [install, setInstall] = useState<BrowserInstallState | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState<{ readonly kind: 'ok' | 'err'; readonly text: string } | null>(null)
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await fetch(resolveHttpUrl(SETTINGS_PATH), { cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json()) as SettingsApiResponse
+      setSettings(data.settings)
+      setBrowser(data.browser)
+      setInstall(data.install)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setNotice({ kind: 'err', text: `读取设置失败：${msg}` })
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadSettings()
+  }, [loadSettings])
+
+  useEffect(() => {
+    if (install?.status !== 'installing') return
+    const timer = setInterval(() => {
+      void fetch(resolveHttpUrl(INSTALL_BROWSER_PATH), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { install?: BrowserInstallState; browser?: BrowserDetectResult } | null) => {
+          if (!data) return
+          if (data.install) setInstall(data.install)
+          if (data.browser) setBrowser(data.browser)
+        })
+        .catch(() => undefined)
+    }, 600)
+    return () => clearInterval(timer)
+  }, [install?.status])
+
+  const handleSave = async (e: SyntheticEvent): Promise<void> => {
+    e.preventDefault()
+    setSaving(true)
+    setNotice(null)
+    try {
+      const res = await fetch(resolveHttpUrl(SETTINGS_PATH), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(settings),
+      })
+      const data = (await res.json()) as SettingsApiResponse
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      setSettings(data.settings)
+      setBrowser(data.browser)
+      setInstall(data.install)
+      setNotice({ kind: 'ok', text: '设置已保存并立即生效' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setNotice({ kind: 'err', text: `保存失败：${msg}` })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleReset = async (): Promise<void> => {
+    setSaving(true)
+    setNotice(null)
+    try {
+      const res = await fetch(resolveHttpUrl(SETTINGS_PATH), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reset: true }),
+      })
+      const data = (await res.json()) as SettingsApiResponse
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      setSettings(data.settings)
+      setBrowser(data.browser)
+      setInstall(data.install)
+      setNotice({ kind: 'ok', text: '已恢复默认设置' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setNotice({ kind: 'err', text: `重置失败：${msg}` })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleInstallChromium = async (): Promise<void> => {
+    setNotice(null)
+    try {
+      const res = await fetch(resolveHttpUrl(INSTALL_BROWSER_PATH), { method: 'POST' })
+      const data = (await res.json()) as { install?: BrowserInstallState; browser?: BrowserDetectResult }
+      if (data.install) setInstall(data.install)
+      if (data.browser) setBrowser(data.browser)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setNotice({ kind: 'err', text: `触发下载失败：${msg}` })
+    }
+  }
+
+  return (
+    <form className="dpb-settings-root" onSubmit={handleSave}>
+      <div className="dpb-settings-header">
+        <h3 className="dpb-settings-title">Pilot Browser</h3>
+        <p className="dpb-settings-subtitle">配置侧边浏览器默认首页、内核路径、画质与 AI 交互行为</p>
+      </div>
+
+      <div className="dpb-settings-card">
+        <div className="dpb-settings-row">
+          <div className="dpb-settings-label-col">
+            <span className="dpb-settings-label">浏览器内核状态</span>
+            <span className="dpb-settings-desc">
+              {loading
+                ? '正在检测…'
+                : browser?.found
+                  ? `已就绪 (${browser.source}): ${browser.executablePath}`
+                  : '未检测到可用 Chrome / Edge / Chromium'}
+            </span>
+          </div>
+          {!loading && browser && !browser.found && (
+            <button
+              type="button"
+              className="dpb-settings-btn"
+              disabled={install?.status === 'installing'}
+              onClick={() => void handleInstallChromium()}
+            >
+              {install?.status === 'installing' ? `下载中 ${install.percent}%` : '一键下载 Chromium'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="dpb-settings-card">
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">默认主页</span>
+          <input
+            className="dpb-settings-input"
+            value={settings.homepage}
+            placeholder="https://www.bing.com（留空则打开空白页）"
+            onChange={(e) => setSettings((s) => ({ ...s, homepage: e.currentTarget.value }))}
+          />
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">默认搜索引擎</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.searchEngine}
+            onChange={(e) => setSettings((s) => ({ ...s, searchEngine: e.currentTarget.value as SearchEngineId }))}
+          >
+            <option value="bing">Bing（必应）</option>
+            <option value="google">Google</option>
+            <option value="baidu">百度</option>
+            <option value="duckduckgo">DuckDuckGo</option>
+          </select>
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">自定义浏览器可执行文件路径（可选）</span>
+          <input
+            className="dpb-settings-input"
+            value={settings.executablePath}
+            placeholder="留空则自动探测本机 Chrome / Edge / Chromium"
+            onChange={(e) => setSettings((s) => ({ ...s, executablePath: e.currentTarget.value }))}
+          />
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">代理服务器（可选）</span>
+          <input
+            className="dpb-settings-input"
+            value={settings.proxyServer}
+            placeholder="例如 http://127.0.0.1:7890"
+            onChange={(e) => setSettings((s) => ({ ...s, proxyServer: e.currentTarget.value }))}
+          />
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">画面串流清晰度：{settings.screencastQuality}%</span>
+          <input
+            type="range"
+            min={50}
+            max={95}
+            step={5}
+            value={settings.screencastQuality}
+            onChange={(e) => setSettings((s) => ({ ...s, screencastQuality: Number(e.currentTarget.value) }))}
+          />
+        </label>
+      </div>
+
+      <div className="dpb-settings-card">
+        <label className="dpb-settings-toggle">
+          <span>显示 AI 独立虚拟鼠标与点击涟漪</span>
+          <input
+            type="checkbox"
+            checked={settings.showVirtualCursor}
+            onChange={(e) => setSettings((s) => ({ ...s, showVirtualCursor: e.currentTarget.checked }))}
+          />
+        </label>
+        <label className="dpb-settings-toggle">
+          <span>显示底部交互状态胶囊与流光边框</span>
+          <input
+            type="checkbox"
+            checked={settings.showStatusHud}
+            onChange={(e) => setSettings((s) => ({ ...s, showStatusHud: e.currentTarget.checked }))}
+          />
+        </label>
+        <label className="dpb-settings-toggle">
+          <span>AI 打开网页时自动展开右侧边栏</span>
+          <input
+            type="checkbox"
+            checked={settings.autoRevealSidebar}
+            onChange={(e) => setSettings((s) => ({ ...s, autoRevealSidebar: e.currentTarget.checked }))}
+          />
+        </label>
+      </div>
+
+      {notice && (
+        <div className="dpb-settings-notice" data-kind={notice.kind} role="status">
+          {notice.text}
+        </div>
+      )}
+
+      <div className="dpb-settings-actions">
+        <button type="submit" className="dpb-settings-btn dpb-settings-btn-primary" disabled={saving || loading}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+        <button type="button" className="dpb-settings-btn" disabled={saving || loading} onClick={() => void handleReset()}>
+          恢复默认
+        </button>
+      </div>
+    </form>
+  )
+}

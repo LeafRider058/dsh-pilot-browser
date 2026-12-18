@@ -5,6 +5,31 @@ export const TAB_KIND = 'pilot-browser'
 export const WS_PATH = '/pilot-browser/ws'
 export const STATUS_PATH = '/api/dsh-pilot-browser/status'
 export const INSTALL_BROWSER_PATH = '/api/dsh-pilot-browser/install-browser'
+export const SETTINGS_PATH = '/api/dsh-pilot-browser/settings'
+
+export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
+
+export interface PilotBrowserSettings {
+  readonly homepage: string
+  readonly searchEngine: SearchEngineId
+  readonly executablePath: string
+  readonly proxyServer: string
+  readonly screencastQuality: number
+  readonly showVirtualCursor: boolean
+  readonly showStatusHud: boolean
+  readonly autoRevealSidebar: boolean
+}
+
+export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
+  homepage: 'https://www.bing.com',
+  searchEngine: 'bing',
+  executablePath: '',
+  proxyServer: '',
+  screencastQuality: 80,
+  showVirtualCursor: true,
+  showStatusHud: true,
+  autoRevealSidebar: true,
+}
 
 export interface BrowserInstallState {
   readonly status: 'idle' | 'installing' | 'succeeded' | 'failed'
@@ -147,6 +172,7 @@ export type HostMessage =
       readonly hud: HudState
       readonly browser: BrowserDetectResult
       readonly actionLog?: readonly ActionLogEntry[]
+      readonly settings?: PilotBrowserSettings
     }
   | { readonly type: 'nav_state'; readonly navState: TabNavState }
   | { readonly type: 'hud_state'; readonly hud: HudState }
@@ -154,6 +180,7 @@ export type HostMessage =
   | { readonly type: 'action_log'; readonly entries: readonly ActionLogEntry[] }
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
+  | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }
   | { readonly type: 'error'; readonly code: string; readonly message: string }
 
 /**
