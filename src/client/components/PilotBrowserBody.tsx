@@ -13,10 +13,11 @@ import {
   type SyntheticEvent,
   type WheelEvent,
 } from 'react'
-import { INSTALL_BROWSER_PATH } from '../../shared/protocol.ts'
+import { INSTALL_BROWSER_PATH, type ViewportMode } from '../../shared/protocol.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
+import { computeFittedStageSize, computeRemoteViewport } from '../viewport-layout.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
 import { StatusHudBar } from './StatusHudBar.tsx'
 import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
@@ -54,17 +55,40 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const snap = useSyncExternalStore(subscribeTabStore, () => getTabSnapshot(tab.id))
   const [draftUrl, setDraftUrl] = useState(() => tab.navigation.params?.url ?? '')
   const [editingUrl, setEditingUrl] = useState(false)
+  const [viewportModeOverride, setViewportModeOverride] = useState<ViewportMode | null>(null)
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number } | null>(null)
+  const [remoteVpSize, setRemoteVpSize] = useState<{ width: number; height: number }>({ width: 1366, height: 900 })
+
+  const viewportMode: ViewportMode = viewportModeOverride ?? snap.settings.viewportMode ?? 'desktop'
 
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const imeRef = useRef<HTMLTextAreaElement | null>(null)
   const wsRef = useRef<PilotBrowserWsClient | null>(null)
   const cursorRef = useRef<VirtualCursorHandle | null>(null)
-  const remoteVpRef = useRef<{ width: number; height: number }>({ width: 800, height: 720 })
+  const remoteVpRef = useRef<{ width: number; height: number }>({ width: 1366, height: 900 })
+  const viewportModeRef = useRef<ViewportMode>(viewportMode)
+  viewportModeRef.current = viewportMode
+  const lastSentVpRef = useRef<{ width: number; height: number; dpr: number } | null>(null)
   const composingRef = useRef(false)
   const lastMoveAtRef = useRef(0)
 
   const initialUrlRef = useRef(tab.navigation.params?.url)
+
+  const syncViewportSize = (force = false): void => {
+    const rect = wrapRef.current?.getBoundingClientRect()
+    if (!rect || rect.width < 50 || rect.height < 50) return
+    const nextW = Math.round(rect.width)
+    const nextH = Math.round(rect.height)
+    setContainerSize((prev) => (prev && prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }))
+    const vp = computeRemoteViewport(rect.width, rect.height, window.devicePixelRatio || 1, viewportModeRef.current)
+    const prevSent = lastSentVpRef.current
+    if (!force && prevSent && prevSent.width === vp.width && prevSent.height === vp.height && prevSent.dpr === vp.dpr) {
+      return
+    }
+    lastSentVpRef.current = vp
+    wsRef.current?.resize(vp.width, vp.height, vp.dpr)
+  }
 
   useEffect(() => {
     if (!editingUrl) {
@@ -78,14 +102,20 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
       tabId: tab.id,
       getViewport: () => {
         const rect = wrapRef.current?.getBoundingClientRect()
-        return {
-          width: Math.max(320, Math.round(rect?.width || 800)),
-          height: Math.max(240, Math.round(rect?.height || 720)),
-          dpr: Math.min(2, window.devicePixelRatio || 1),
-        }
+        const vp = computeRemoteViewport(
+          rect?.width ?? 0,
+          rect?.height ?? 0,
+          window.devicePixelRatio || 1,
+          viewportModeRef.current,
+        )
+        lastSentVpRef.current = vp
+        return vp
       },
       getInitialUrl: () => initialUrlRef.current,
       onConnectedChange: (connected, detail) => {
+        if (!connected) {
+          lastSentVpRef.current = null
+        }
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
           connected,
@@ -105,6 +135,8 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           settings: msg.settings ?? prev.settings,
           hostError: undefined,
         }))
+        lastSentVpRef.current = null
+        requestAnimationFrame(() => syncViewportSize(true))
       },
       onNavState: (msg) => {
         updateTabSnapshot(tab.id, (prev) => ({
@@ -136,6 +168,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         }))
       },
       onSettingsUpdated: (settings) => {
+        setViewportModeOverride(null)
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
           settings,
@@ -148,7 +181,12 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         }))
       },
       onFrame: ({ width, height, bitmap }) => {
-        remoteVpRef.current = { width: Math.max(1, width), height: Math.max(1, height) }
+        const nextW = Math.max(1, width)
+        const nextH = Math.max(1, height)
+        if (remoteVpRef.current.width !== nextW || remoteVpRef.current.height !== nextH) {
+          remoteVpRef.current = { width: nextW, height: nextH }
+          setRemoteVpSize({ width: nextW, height: nextH })
+        }
         const canvas = canvasRef.current
         if (!canvas) {
           bitmap.close()
@@ -160,6 +198,8 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         }
         const ctx = canvas.getContext('2d')
         if (ctx) {
+          ctx.imageSmoothingEnabled = true
+          ctx.imageSmoothingQuality = 'high'
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
         }
         bitmap.close()
@@ -177,24 +217,34 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
   useEffect(() => {
     wsRef.current?.setVisibility(tab.visible)
+    if (tab.visible) {
+      requestAnimationFrame(() => syncViewportSize())
+    }
   }, [tab.visible])
+
+  useEffect(() => {
+    syncViewportSize(true)
+  }, [viewportMode])
 
   useEffect(() => {
     const el = wrapRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
+    const initialRect = el.getBoundingClientRect()
+    if (initialRect.width >= 50 && initialRect.height >= 50) {
+      setContainerSize({ width: Math.round(initialRect.width), height: Math.round(initialRect.height) })
+    }
     let timer: ReturnType<typeof setTimeout> | null = null
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect
       if (!rect || rect.width < 50 || rect.height < 50) return
+      const cw = Math.round(rect.width)
+      const ch = Math.round(rect.height)
+      setContainerSize((prev) => (prev && prev.width === cw && prev.height === ch ? prev : { width: cw, height: ch }))
       if (timer !== null) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
-        wsRef.current?.resize(
-          Math.round(rect.width),
-          Math.round(rect.height),
-          Math.min(2, window.devicePixelRatio || 1),
-        )
-      }, 150)
+        syncViewportSize()
+      }, 120)
     })
     ro.observe(el)
     return () => {
@@ -253,10 +303,14 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   }
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>): void => {
+    const rect = canvasRef.current?.getBoundingClientRect()
+    const scaleFactor = rect && rect.width > 0
+      ? Math.max(1, Math.min(2.5, remoteVpRef.current.width / rect.width))
+      : 1
     const { x, y } = toRemoteCoords(e)
     wsRef.current?.sendMouse('wheel', x, y, {
-      deltaX: Math.round(e.deltaX),
-      deltaY: Math.round(e.deltaY),
+      deltaX: Math.round(e.deltaX * scaleFactor),
+      deltaY: Math.round(e.deltaY * scaleFactor),
       modifiers: eventModifiers(e),
     })
   }
@@ -301,51 +355,60 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     if (text) wsRef.current?.insertText(text)
   }
 
+  const stageSize = containerSize
+    ? computeFittedStageSize(containerSize.width, containerSize.height, remoteVpSize.width, remoteVpSize.height)
+    : null
+  const stageStyle = stageSize
+    ? { width: `${stageSize.width}px`, height: `${stageSize.height}px` }
+    : { width: '100%', height: '100%' }
+
   return (
     <div className="dpb-root">
       <div className="dpb-toolbar">
-        <button
-          type="button"
-          className="dpb-btn"
-          title="后退"
-          aria-label="后退"
-          disabled={!navState.canGoBack}
-          onClick={() => wsRef.current?.goBack()}
-        >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          className="dpb-btn"
-          title="前进"
-          aria-label="前进"
-          disabled={!navState.canGoForward}
-          onClick={() => wsRef.current?.goForward()}
-        >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          className="dpb-btn"
-          title={navState.loading ? '停止加载' : '刷新'}
-          aria-label={navState.loading ? '停止加载' : '刷新'}
-          disabled={!hasUrl}
-          onClick={() => (navState.loading ? wsRef.current?.stop() : wsRef.current?.reload())}
-        >
-          {navState.loading ? (
+        <div className="dpb-toolbar-nav">
+          <button
+            type="button"
+            className="dpb-btn"
+            title="后退"
+            aria-label="后退"
+            disabled={!navState.canGoBack}
+            onClick={() => wsRef.current?.goBack()}
+          >
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-              <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-          ) : (
+          </button>
+          <button
+            type="button"
+            className="dpb-btn"
+            title="前进"
+            aria-label="前进"
+            disabled={!navState.canGoForward}
+            onClick={() => wsRef.current?.goForward()}
+          >
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-              <path d="M13 8a5 5 0 1 1-1.3-3.36M13 2.8v2.7h-2.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-          )}
-        </button>
+          </button>
+          <button
+            type="button"
+            className="dpb-btn"
+            title={navState.loading ? '停止加载' : '刷新'}
+            aria-label={navState.loading ? '停止加载' : '刷新'}
+            disabled={!hasUrl}
+            onClick={() => (navState.loading ? wsRef.current?.stop() : wsRef.current?.reload())}
+          >
+            {navState.loading ? (
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M13 8a5 5 0 1 1-1.3-3.36M13 2.8v2.7h-2.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </button>
+        </div>
 
         <form className="dpb-addr-form" onSubmit={handleNavigateSubmit}>
           <input
@@ -368,34 +431,51 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           />
         </form>
 
-        <button
-          type="button"
-          className="dpb-mode-pill"
-          data-mode={hud.controlMode}
-          data-paused={isPausedOrWaiting ? 'true' : 'false'}
-          title={isPausedOrWaiting ? '交回 AI 继续执行' : isAiWorking ? '暂停 AI 并由您接管' : '当前处于自由浏览模式'}
-          onClick={() => {
-            if (isPausedOrWaiting) wsRef.current?.resumeAi()
-            else if (isAiWorking) wsRef.current?.takeover()
-          }}
-        >
-          {isPausedOrWaiting ? '交回 AI' : hud.controlMode === 'ai' ? 'AI 操控中' : '自由浏览'}
-        </button>
+        <div className="dpb-toolbar-actions">
+          <button
+            type="button"
+            className="dpb-vp-btn"
+            data-active={viewportMode === 'desktop' ? 'true' : 'false'}
+            title={
+              viewportMode === 'desktop'
+                ? '当前：桌面缩放适配（1366px 完整视口），点击切换为 1:1 响应式'
+                : '当前：1:1 响应式视口，点击切换为桌面缩放适配'
+            }
+            aria-label="切换视口适配模式"
+            onClick={() => setViewportModeOverride(viewportMode === 'desktop' ? 'responsive' : 'desktop')}
+          >
+            {viewportMode === 'desktop' ? '桌面' : '1:1'}
+          </button>
 
-        <button
-          type="button"
-          className="dpb-btn"
-          title="在外部浏览器打开"
-          aria-label="在外部浏览器打开"
-          disabled={!hasUrl}
-          onClick={() => {
-            if (navState.url) window.open(navState.url, '_blank', 'noopener,noreferrer')
-          }}
-        >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5M9.5 2.5h4v4M13.3 2.7L7.5 8.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+          <button
+            type="button"
+            className="dpb-mode-pill"
+            data-mode={hud.controlMode}
+            data-paused={isPausedOrWaiting ? 'true' : 'false'}
+            title={isPausedOrWaiting ? '交回 AI 继续执行' : isAiWorking ? '暂停 AI 并由您接管' : '当前处于自由浏览模式'}
+            onClick={() => {
+              if (isPausedOrWaiting) wsRef.current?.resumeAi()
+              else if (isAiWorking) wsRef.current?.takeover()
+            }}
+          >
+            {isPausedOrWaiting ? '交回 AI' : hud.controlMode === 'ai' ? 'AI 操控中' : '自由浏览'}
+          </button>
+
+          <button
+            type="button"
+            className="dpb-btn"
+            title="在外部浏览器打开"
+            aria-label="在外部浏览器打开"
+            disabled={!hasUrl}
+            onClick={() => {
+              if (navState.url) window.open(navState.url, '_blank', 'noopener,noreferrer')
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5M9.5 2.5h4v4M13.3 2.7L7.5 8.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       <div className="dpb-progress-track">
@@ -425,23 +505,25 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
             }
           }}
         />
-        <canvas
-          ref={canvasRef}
-          className="dpb-canvas"
-          tabIndex={0}
-          onMouseMove={handleMouseMove}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onWheel={handleWheel}
-          onContextMenu={(e) => e.preventDefault()}
-        />
-
-        {settings.showVirtualCursor && (
-          <VirtualCursorOverlay
-            ref={cursorRef}
-            getRemoteViewport={() => remoteVpRef.current}
+        <div className="dpb-stage" style={stageStyle}>
+          <canvas
+            ref={canvasRef}
+            className="dpb-canvas"
+            tabIndex={0}
+            onMouseMove={handleMouseMove}
+            onMouseDown={handleMouseDown}
+            onMouseUp={handleMouseUp}
+            onWheel={handleWheel}
+            onContextMenu={(e) => e.preventDefault()}
           />
-        )}
+
+          {settings.showVirtualCursor && (
+            <VirtualCursorOverlay
+              ref={cursorRef}
+              getRemoteViewport={() => remoteVpRef.current}
+            />
+          )}
+        </div>
 
         {!hasUrl && browser && !browser.found && (
           <div className="dpb-overlay-center">

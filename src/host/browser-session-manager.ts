@@ -17,7 +17,13 @@ import { detectLocalBrowser } from './browser-detect.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
 import type { SettingsStore } from './settings-store.ts'
-import { extractHostLabel, normalizeAddressInput } from './url-utils.ts'
+import {
+  extractHostLabel,
+  isLoopbackHttpUrl,
+  isRedirectTrampolineUrl,
+  normalizeAddressInput,
+  unwrapRedirectUrl,
+} from './url-utils.ts'
 
 export interface ManagedTab {
   readonly key: string
@@ -41,13 +47,55 @@ export interface ManagedTab {
   onFrame?: (frame: Uint8Array) => void
 }
 
-const DEFAULT_VIEWPORT = { width: 800, height: 720, dpr: 1 }
+const DEFAULT_VIEWPORT = { width: 1366, height: 900, dpr: 1 }
 
 function clampViewport(width?: number, height?: number, dpr?: number): { width: number; height: number; dpr: number } {
   const w = Number.isFinite(width) ? Math.max(320, Math.min(1920, Math.round(width!))) : DEFAULT_VIEWPORT.width
-  const h = Number.isFinite(height) ? Math.max(240, Math.min(1440, Math.round(height!))) : DEFAULT_VIEWPORT.height
+  const h = Number.isFinite(height) ? Math.max(240, Math.min(2000, Math.round(height!))) : DEFAULT_VIEWPORT.height
   const d = Number.isFinite(dpr) ? Math.max(1, Math.min(2, Number(dpr!))) : DEFAULT_VIEWPORT.dpr
   return { width: w, height: h, dpr: d }
+}
+
+function extractChromeMajorVersion(rawVersion: string): string {
+  const match = /^(\d+)/.exec(rawVersion.trim())
+  return match ? match[1] : '136'
+}
+
+function buildRealisticUserAgent(major: string, platform = process.platform): string {
+  if (platform === 'darwin') {
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+  }
+  if (platform === 'linux') {
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+  }
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+}
+
+function buildUserAgentMetadata(major: string, platform = process.platform) {
+  const fullVersion = `${major}.0.0.0`
+  const osName = platform === 'darwin' ? 'macOS' : platform === 'linux' ? 'Linux' : 'Windows'
+  const osVersion = platform === 'darwin' ? '14.5.0' : platform === 'linux' ? '6.5.0' : '15.0.0'
+  const arch = process.arch === 'arm64' ? 'arm' : 'x86'
+  return {
+    brands: [
+      { brand: 'Chromium', version: major },
+      { brand: 'Google Chrome', version: major },
+      { brand: 'Not-A.Brand', version: '99' },
+    ],
+    fullVersionList: [
+      { brand: 'Chromium', version: fullVersion },
+      { brand: 'Google Chrome', version: fullVersion },
+      { brand: 'Not-A.Brand', version: '99.0.0.0' },
+    ],
+    fullVersion,
+    platform: osName,
+    platformVersion: osVersion,
+    architecture: arch,
+    model: '',
+    mobile: false,
+    bitness: '64',
+    wow64: false,
+  }
 }
 
 export class BrowserSessionManager {
@@ -121,6 +169,7 @@ export class BrowserSessionManager {
             '--disable-blink-features=AutomationControlled',
             '--no-first-run',
             '--no-default-browser-check',
+            '--lang=zh-CN',
           ],
         })
         browser.on('disconnected', () => {
@@ -146,11 +195,18 @@ export class BrowserSessionManager {
     const existing = this.contexts.get(sessionId)
     if (existing) return existing
     const browser = await this.ensureBrowser(signal)
+    const major = extractChromeMajorVersion(browser.version())
+    const userAgent = buildRealisticUserAgent(major)
     const context = await raceWithSignal(
       browser.newContext({
         viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
         deviceScaleFactor: 1,
         ignoreHTTPSErrors: true,
+        userAgent,
+        locale: 'zh-CN',
+        extraHTTPHeaders: {
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        },
       }),
       signal,
     )
@@ -182,6 +238,15 @@ export class BrowserSessionManager {
     const page = await raceWithSignal(context.newPage(), signal)
     await raceWithSignal(page.setViewportSize({ width: vp.width, height: vp.height }), signal)
     const cdp = await raceWithSignal(context.newCDPSession(page), signal)
+    const major = extractChromeMajorVersion(page.context().browser()?.version() ?? '')
+    const userAgent = buildRealisticUserAgent(major)
+    const cdpPlatform = process.platform === 'darwin' ? 'MacIntel' : process.platform === 'linux' ? 'Linux x86_64' : 'Win32'
+    await cdp.send('Emulation.setUserAgentOverride', {
+      userAgent,
+      acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8',
+      platform: cdpPlatform,
+      userAgentMetadata: buildUserAgentMetadata(major),
+    }).catch(() => undefined)
 
     let managed!: ManagedTab
 
@@ -277,10 +342,31 @@ export class BrowserSessionManager {
     page.on('popup', (popup) => {
       void (async () => {
         try {
-          await popup.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => undefined)
-          const targetUrl = popup.url()
+          const initialUrl = popup.url()
+          const directTarget = unwrapRedirectUrl(initialUrl)
+          if (directTarget) {
+            await popup.close().catch(() => undefined)
+            await this.navigate(managed, directTarget)
+            return
+          }
+
+          if (!initialUrl || initialUrl === 'about:blank' || isRedirectTrampolineUrl(initialUrl)) {
+            await popup.waitForURL(
+              (u) => {
+                const s = u.toString()
+                return Boolean(s && s !== 'about:blank' && !isRedirectTrampolineUrl(s))
+              },
+              { timeout: 5_000 },
+            ).catch(() => undefined)
+            if (!popup.url() || popup.url() === 'about:blank') {
+              await popup.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined)
+            }
+          }
+
+          const rawUrl = popup.url()
+          const targetUrl = unwrapRedirectUrl(rawUrl) ?? rawUrl
           await popup.close().catch(() => undefined)
-          if (targetUrl && targetUrl !== 'about:blank') {
+          if (targetUrl && targetUrl !== 'about:blank' && /^https?:\/\//i.test(targetUrl)) {
             await this.navigate(managed, targetUrl)
           }
         } catch {
@@ -453,13 +539,65 @@ export class BrowserSessionManager {
     this.setHud(tab, 'navigating', `正在打开 ${hostLabel}…`)
 
     try {
-      await raceWithSignal(
-        tab.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
-        signal,
-        () => {
-          void tab.cdp.send('Page.stopLoading').catch(() => undefined)
-        },
-      )
+      const stopLoading = (): void => {
+        void tab.cdp.send('Page.stopLoading').catch(() => undefined)
+      }
+
+      let navCount = 0
+      const onMainFrameNav = (frame: unknown): void => {
+        if (frame === tab.page.mainFrame()) navCount += 1
+      }
+      tab.page.on('framenavigated', onMainFrameNav)
+
+      let response: Awaited<ReturnType<typeof tab.page.goto>> = null
+      try {
+        try {
+          response = await raceWithSignal(
+            tab.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+            signal,
+            stopLoading,
+          )
+        } catch (err) {
+          if (signal?.aborted) throw err
+          const msg = err instanceof Error ? err.message : String(err)
+          if (
+            targetUrl.startsWith('http://') &&
+            !isLoopbackHttpUrl(targetUrl) &&
+            /Timeout|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE/i.test(msg)
+          ) {
+            const httpsUrl = `https://${targetUrl.slice('http://'.length)}`
+            response = await raceWithSignal(
+              tab.page.goto(httpsUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 }),
+              signal,
+              stopLoading,
+            )
+          } else {
+            throw err
+          }
+        }
+
+        // Handle JS-challenge / WAF interstitials (e.g. Ruishu 412 -> automatic reload to 200)
+        const status = response?.status() ?? 0
+        if (status === 412 || status === 503 || status === 429 || status === 202) {
+          const navAtGotoEnd = navCount
+          if (navAtGotoEnd <= 1) {
+            await raceWithSignal(
+              tab.page.waitForEvent('framenavigated', {
+                predicate: (frame) => frame === tab.page.mainFrame(),
+                timeout: 6_000,
+              }).catch(() => undefined),
+              signal,
+            )
+          }
+          await raceWithSignal(
+            tab.page.waitForLoadState('domcontentloaded', { timeout: 4_000 }).catch(() => undefined),
+            signal,
+          )
+        }
+      } finally {
+        tab.page.off('framenavigated', onMainFrameNav)
+      }
+
       await raceWithSignal(tab.screencast.captureSnapshotFrame(), signal)
       const title = await tab.page.title().catch(() => '')
       const hist = await tab.cdp.send('Page.getNavigationHistory').catch(() => null) as {

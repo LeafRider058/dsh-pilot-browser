@@ -8,10 +8,12 @@ export const INSTALL_BROWSER_PATH = '/api/dsh-pilot-browser/install-browser'
 export const SETTINGS_PATH = '/api/dsh-pilot-browser/settings'
 
 export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
+export type ViewportMode = 'desktop' | 'responsive'
 
 export interface PilotBrowserSettings {
   readonly homepage: string
   readonly searchEngine: SearchEngineId
+  readonly viewportMode: ViewportMode
   readonly executablePath: string
   readonly proxyServer: string
   readonly screencastQuality: number
@@ -23,6 +25,7 @@ export interface PilotBrowserSettings {
 export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   homepage: 'https://www.bing.com',
   searchEngine: 'bing',
+  viewportMode: 'desktop',
   executablePath: '',
   proxyServer: '',
   screencastQuality: 80,

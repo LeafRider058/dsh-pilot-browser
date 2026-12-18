@@ -74,7 +74,7 @@ export class ScreencastController {
         format: 'jpeg',
         quality,
         maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
-        maxHeight: Math.max(240, Math.min(1440, Math.round(vp.height))),
+        maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
         everyNthFrame: 1,
       })
     } catch {

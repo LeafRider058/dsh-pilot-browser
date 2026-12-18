@@ -9,6 +9,7 @@ import {
   type BrowserInstallState,
   type PilotBrowserSettings,
   type SearchEngineId,
+  type ViewportMode,
 } from '../../shared/protocol.ts'
 import { ensureStyles } from '../styles.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
@@ -34,10 +35,12 @@ export function PilotBrowserSettingsSection(): ReactNode {
     try {
       const res = await fetch(resolveHttpUrl(SETTINGS_PATH), { cache: 'no-store' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = (await res.json()) as SettingsApiResponse
-      setSettings(data.settings)
-      setBrowser(data.browser)
-      setInstall(data.install)
+      const data = (await res.json().catch(() => null)) as SettingsApiResponse | null
+      if (data?.settings && typeof data.settings === 'object') {
+        setSettings({ ...DEFAULT_PILOT_SETTINGS, ...data.settings })
+      }
+      if (data?.browser) setBrowser(data.browser)
+      if (data?.install) setInstall(data.install)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setNotice({ kind: 'err', text: `读取设置失败：${msg}` })
@@ -75,11 +78,13 @@ export function PilotBrowserSettingsSection(): ReactNode {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(settings),
       })
-      const data = (await res.json()) as SettingsApiResponse
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-      setSettings(data.settings)
-      setBrowser(data.browser)
-      setInstall(data.install)
+      const data = (await res.json().catch(() => null)) as SettingsApiResponse | null
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+      if (data?.settings && typeof data.settings === 'object') {
+        setSettings({ ...DEFAULT_PILOT_SETTINGS, ...data.settings })
+      }
+      if (data?.browser) setBrowser(data.browser)
+      if (data?.install) setInstall(data.install)
       setNotice({ kind: 'ok', text: '设置已保存并立即生效' })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -98,11 +103,13 @@ export function PilotBrowserSettingsSection(): ReactNode {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ reset: true }),
       })
-      const data = (await res.json()) as SettingsApiResponse
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-      setSettings(data.settings)
-      setBrowser(data.browser)
-      setInstall(data.install)
+      const data = (await res.json().catch(() => null)) as SettingsApiResponse | null
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+      if (data?.settings && typeof data.settings === 'object') {
+        setSettings({ ...DEFAULT_PILOT_SETTINGS, ...data.settings })
+      }
+      if (data?.browser) setBrowser(data.browser)
+      if (data?.install) setInstall(data.install)
       setNotice({ kind: 'ok', text: '已恢复默认设置' })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -116,9 +123,9 @@ export function PilotBrowserSettingsSection(): ReactNode {
     setNotice(null)
     try {
       const res = await fetch(resolveHttpUrl(INSTALL_BROWSER_PATH), { method: 'POST' })
-      const data = (await res.json()) as { install?: BrowserInstallState; browser?: BrowserDetectResult }
-      if (data.install) setInstall(data.install)
-      if (data.browser) setBrowser(data.browser)
+      const data = (await res.json().catch(() => null)) as { install?: BrowserInstallState; browser?: BrowserDetectResult } | null
+      if (data?.install) setInstall(data.install)
+      if (data?.browser) setBrowser(data.browser)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setNotice({ kind: 'err', text: `触发下载失败：${msg}` })
@@ -164,7 +171,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
             className="dpb-settings-input"
             value={settings.homepage}
             placeholder="https://www.bing.com（留空则打开空白页）"
-            onChange={(e) => setSettings((s) => ({ ...s, homepage: e.currentTarget.value }))}
+            onChange={(e) => {
+              const homepage = e.currentTarget.value
+              setSettings((s) => ({ ...s, homepage }))
+            }}
           />
         </label>
 
@@ -173,7 +183,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
           <select
             className="dpb-settings-input"
             value={settings.searchEngine}
-            onChange={(e) => setSettings((s) => ({ ...s, searchEngine: e.currentTarget.value as SearchEngineId }))}
+            onChange={(e) => {
+              const searchEngine = e.currentTarget.value as SearchEngineId
+              setSettings((s) => ({ ...s, searchEngine }))
+            }}
           >
             <option value="bing">Bing（必应）</option>
             <option value="google">Google</option>
@@ -183,12 +196,30 @@ export function PilotBrowserSettingsSection(): ReactNode {
         </label>
 
         <label className="dpb-settings-field">
+          <span className="dpb-settings-label">默认视口适配模式</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.viewportMode}
+            onChange={(e) => {
+              const viewportMode = e.currentTarget.value as ViewportMode
+              setSettings((s) => ({ ...s, viewportMode }))
+            }}
+          >
+            <option value="desktop">桌面缩放适配（推荐，小窗口完整显示桌面网页）</option>
+            <option value="responsive">1:1 响应式视口（跟随侧边栏实际像素）</option>
+          </select>
+        </label>
+
+        <label className="dpb-settings-field">
           <span className="dpb-settings-label">自定义浏览器可执行文件路径（可选）</span>
           <input
             className="dpb-settings-input"
             value={settings.executablePath}
             placeholder="留空则自动探测本机 Chrome / Edge / Chromium"
-            onChange={(e) => setSettings((s) => ({ ...s, executablePath: e.currentTarget.value }))}
+            onChange={(e) => {
+              const executablePath = e.currentTarget.value
+              setSettings((s) => ({ ...s, executablePath }))
+            }}
           />
         </label>
 
@@ -198,7 +229,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
             className="dpb-settings-input"
             value={settings.proxyServer}
             placeholder="例如 http://127.0.0.1:7890"
-            onChange={(e) => setSettings((s) => ({ ...s, proxyServer: e.currentTarget.value }))}
+            onChange={(e) => {
+              const proxyServer = e.currentTarget.value
+              setSettings((s) => ({ ...s, proxyServer }))
+            }}
           />
         </label>
 
@@ -210,7 +244,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
             max={95}
             step={5}
             value={settings.screencastQuality}
-            onChange={(e) => setSettings((s) => ({ ...s, screencastQuality: Number(e.currentTarget.value) }))}
+            onChange={(e) => {
+              const screencastQuality = Number(e.currentTarget.value)
+              setSettings((s) => ({ ...s, screencastQuality }))
+            }}
           />
         </label>
       </div>
@@ -221,7 +258,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
           <input
             type="checkbox"
             checked={settings.showVirtualCursor}
-            onChange={(e) => setSettings((s) => ({ ...s, showVirtualCursor: e.currentTarget.checked }))}
+            onChange={(e) => {
+              const showVirtualCursor = e.currentTarget.checked
+              setSettings((s) => ({ ...s, showVirtualCursor }))
+            }}
           />
         </label>
         <label className="dpb-settings-toggle">
@@ -229,7 +269,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
           <input
             type="checkbox"
             checked={settings.showStatusHud}
-            onChange={(e) => setSettings((s) => ({ ...s, showStatusHud: e.currentTarget.checked }))}
+            onChange={(e) => {
+              const showStatusHud = e.currentTarget.checked
+              setSettings((s) => ({ ...s, showStatusHud }))
+            }}
           />
         </label>
         <label className="dpb-settings-toggle">
@@ -237,7 +280,10 @@ export function PilotBrowserSettingsSection(): ReactNode {
           <input
             type="checkbox"
             checked={settings.autoRevealSidebar}
-            onChange={(e) => setSettings((s) => ({ ...s, autoRevealSidebar: e.currentTarget.checked }))}
+            onChange={(e) => {
+              const autoRevealSidebar = e.currentTarget.checked
+              setSettings((s) => ({ ...s, autoRevealSidebar }))
+            }}
           />
         </label>
       </div>

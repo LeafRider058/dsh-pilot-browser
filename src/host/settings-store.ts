@@ -7,9 +7,11 @@ import {
   DEFAULT_PILOT_SETTINGS,
   type PilotBrowserSettings,
   type SearchEngineId,
+  type ViewportMode,
 } from '../shared/protocol.ts'
 
 const VALID_SEARCH_ENGINES = new Set<SearchEngineId>(['bing', 'google', 'baidu', 'duckduckgo'])
+const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive'])
 
 export function defaultSettingsFilePath(): string {
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -41,6 +43,11 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       ? (obj.searchEngine as SearchEngineId)
       : base.searchEngine
 
+  const viewportMode =
+    typeof obj.viewportMode === 'string' && VALID_VIEWPORT_MODES.has(obj.viewportMode as ViewportMode)
+      ? (obj.viewportMode as ViewportMode)
+      : base.viewportMode
+
   const qualityRaw = typeof obj.screencastQuality === 'number' ? obj.screencastQuality : base.screencastQuality
   const screencastQuality = Number.isFinite(qualityRaw)
     ? Math.max(50, Math.min(95, Math.round(qualityRaw)))
@@ -49,6 +56,7 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
   return {
     homepage: obj.homepage !== undefined ? sanitizeHomepage(obj.homepage, base.homepage) : base.homepage,
     searchEngine,
+    viewportMode,
     executablePath: typeof obj.executablePath === 'string' ? obj.executablePath.trim() : base.executablePath,
     proxyServer: typeof obj.proxyServer === 'string' ? obj.proxyServer.trim() : base.proxyServer,
     screencastQuality,

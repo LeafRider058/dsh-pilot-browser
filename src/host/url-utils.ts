@@ -84,3 +84,81 @@ export function extractHostLabel(url: string): string {
     return url
   }
 }
+
+function decodeBase64Url(raw: string): string | null {
+  try {
+    const normalized = raw.replace(/-/g, '+').replace(/_/g, '/')
+    const padLen = (4 - (normalized.length % 4)) % 4
+    const padded = normalized + '='.repeat(padLen)
+    return Buffer.from(padded, 'base64').toString('utf8')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Unwrap known search-engine redirect trampolines (e.g. Bing `/ck/a?...&u=a1<base64url>`).
+ * Returns the decoded HTTP(S) URL or `null` when not a recognized redirect wrapper.
+ */
+export function unwrapRedirectUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    if ((host === 'bing.com' || host.endsWith('.bing.com')) && parsed.pathname.startsWith('/ck/a')) {
+      const u = parsed.searchParams.get('u')
+      if (u && u.startsWith('a1') && u.length > 2) {
+        const decoded = decodeBase64Url(u.slice(2))
+        if (decoded) {
+          const target = new URL(decoded)
+          if (target.protocol === 'http:' || target.protocol === 'https:') {
+            return target.toString()
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return null
+}
+
+/**
+ * Return `true` when `rawUrl` is an intermediate search-engine redirect trampoline
+ * that should settle before capturing the popup's final destination.
+ */
+export function isRedirectTrampolineUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    const path = parsed.pathname
+    if ((host === 'bing.com' || host.endsWith('.bing.com')) && path.startsWith('/ck/a')) return true
+    if ((host === 'baidu.com' || host.endsWith('.baidu.com')) && path.startsWith('/link')) return true
+    if ((host === 'google.com' || host.endsWith('.google.com')) && path === '/url') return true
+    if ((host === 'sogou.com' || host.endsWith('.sogou.com')) && path.startsWith('/link')) return true
+    if ((host === 'so.com' || host.endsWith('.so.com')) && path.startsWith('/link')) return true
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Return `true` when `rawUrl` points to a loopback or local-network host. */
+export function isLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.endsWith('.local')
+    )
+  } catch {
+    return false
+  }
+}
