@@ -1,6 +1,6 @@
 # dsh-pilot-browser
 
-> ![Status](https://img.shields.io/badge/status-Design%20%26%20Planning%20Phase-blue)
+> ![Status](https://img.shields.io/badge/status-Phase%201%20Complete-brightgreen)
 > ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 > ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1-purple)
 
@@ -18,20 +18,42 @@
 
 ---
 
-## 计划安装方式（发布后）
+## 本地开发与试用（Phase 1）
 
 ```bash
-# 为 Web Profile 安装
-dsh plugin --profile web add dsh-pilot-browser
+git clone https://github.com/LeafRider058/dsh-pilot-browser.git
+cd dsh-pilot-browser
+npm install
+npm run build
 
-# 为 Desktop Profile 安装
+# 挂载到本地 DeepSeek Harness 进行联调
+dsh plugin --profile web add "link:$(pwd)"
+```
+
+### 验证命令
+
+```bash
+npm run typecheck      # TypeScript 严格类型检查
+npm run build          # 构建 Host (lib/index.js) 与 Client (lib/client.js)
+npm test               # 协议、URL 校验、浏览器探测与 DSH 模块加载器单测
+npm run smoke:browser  # 启动真实 Chrome/Edge 验证 CDP 画面串流、鼠标点击、中文输入与前进/后退
+```
+
+### 计划正式安装方式（Phase 4 发布至 npm 后）
+
+```bash
+dsh plugin --profile web add dsh-pilot-browser
 dsh plugin --profile desktop add dsh-pilot-browser
 ```
 
 ---
 
-## 当前进度
+## 开发路线图
 
-项目当前处于 **架构设计与规划阶段（Design & Planning Phase）**，完整工程设计方案请阅读：
+- [x] **Phase 0**：GitHub 仓库初始化与架构设计计划书定稿
+- [x] **Phase 1**：Cordis 双半身插件脚手架、本机 Chrome/Edge 自动探测、`BrowserSessionManager`、CDP Screencast 实时串流、Canvas 交互画布（地址栏、前进/后退/刷新、鼠标滚轮与中文 IME 透传）
+- [ ] **Phase 2**：11 个 `pilot_browser_*` AI 工具集、ARIA + Ref 混合快照、60fps 贝塞尔独立虚拟鼠标与点击涟漪
+- [ ] **Phase 3**：`AgentStatusTracker`、流光呼吸边框、磨砂玻璃状态胶囊（“正在深度思考…”等）、迷你动作轨迹与人机无缝接管闭环
+- [ ] **Phase 4**：Chromium 缺失一键下载兜底、GitHub Actions CI/CD 自动发版至 npm 官方源
 
-- [插件设计计划书 (`docs/DESIGN_PLAN.md`)](docs/DESIGN_PLAN.md)
+详细架构与设计细节请参阅：[插件设计计划书 (`docs/DESIGN_PLAN.md`)](docs/DESIGN_PLAN.md)
