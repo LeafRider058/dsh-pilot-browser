@@ -1,40 +1,83 @@
 # dsh-pilot-browser
 
-> ![Version](https://img.shields.io/badge/version-v0.1.0%20Ready-brightgreen)
+> ![Version](https://img.shields.io/badge/version-v0.1.0-brightgreen)
 > ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-> ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1-purple)
+> ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1%20(0.3.0--rc.4)-purple)
+> ![Node.js](https://img.shields.io/badge/node-%3E%3D22-blue)
 
-为 **DeepSeek Harness (`@deepseek-ai/dsh`)** 打造的 **Antigravity 风格交互式 AI 侧边浏览器插件**（Cordis 双半身插件架构）。
-
----
-
-## 核心亮点
-
-- **任意网页无限制打开**：基于真实 Chromium 内核（CDP Screencast 实时串流 + 交互画布），彻底摆脱内置 `<iframe>` 受 `X-Frame-Options` / `CSP frame-ancestors` 拦截的限制，GitHub、Google、Bilibili、知乎及各类本地开发站点均可流畅嵌入右侧边栏。
-- **独立虚拟鼠标，不抢物理光标**：AI 在后台独立的 `BrowserContext` 中通过虚拟指针完成移动、悬停、点击、输入和滚动，完全不占用用户宿主系统的物理鼠标与键盘焦点；前端以 **60fps 三次贝塞尔曲线**呈现虚拟光标、目标元素聚焦框与点击涟漪。
-- **Antigravity 风格实时交互感**：`AgentStatusTracker` 深度接入 DSH Agent 生命周期事件流，实时呈现**“正在深度思考…”、“正在观察页面结构…”、“正在点击 [按钮]…”、“等待您接管操作…”**等磨砂玻璃状态胶囊、流光呼吸边框与可折叠迷你动作轨迹。
-- **一键人机无缝接管（Human-in-the-loop）**：遇到登录鉴权、验证码（CAPTCHA）或敏感支付确认时主动呼唤用户；用户直接在侧边栏画布内操作，完成后一键交回 AI 自动续接执行。
-- **零门槛安装体验**：依赖轻量的 `playwright-core`，自动探测本机 Chrome / Edge / Chromium；未检测到时支持侧边栏一键下载 Chromium 并实时显示进度条。
+为 **DeepSeek Harness (`@deepseek-ai/dsh`)** 打造的 **Antigravity 风格交互式 AI 侧边浏览器插件**（Cordis 双半身架构）。
 
 ---
 
-## 普通用户安装方式（npm 官方源）
+## 核心特性
+
+- **任意网页无限制打开**：基于真实 Chromium 内核（CDP Screencast 实时串流 + Canvas 交互画布），彻底摆脱内置 `<iframe>` 受 `X-Frame-Options` / `CSP frame-ancestors` 拦截的限制，GitHub、Google、Bilibili、知乎及各类本地站点均可流畅嵌入右侧边栏。
+- **独立虚拟鼠标，零焦点抢占**：AI 在后台独立的 `BrowserContext` 中通过虚拟指针完成移动、悬停、点击、输入和滚动，完全不占用宿主机物理鼠标与键盘焦点；前端以 **60fps 三次贝塞尔曲线**呈现虚拟指针、目标元素聚焦框与点击波纹涟漪。
+- **Antigravity 风格实时交互状态 HUD**：`AgentStatusTracker` 深度接入 DSH Agent 生命周期事件流，在视口上实时呈现**“正在深度思考…”、“正在观察页面结构…”、“正在点击 [按钮]…”、“等待您接管操作…”**等流光呼吸边框、磨砂玻璃状态胶囊与可折叠迷你动作轨迹。
+- **一键人机无缝接管（Human-in-the-loop）**：遇到登录鉴权、验证码（CAPTCHA）或敏感支付确认时主动呼唤用户；用户直接在侧边栏画布内点击/输入（支持中文 IME），完成后点击“交回 AI 继续”自动续接任务。
+- **零门槛内核探测与安装**：依赖轻量的 `playwright-core`，启动时自动探测本机 Chrome / Edge / Chromium；未检测到时支持侧边栏一键下载 Chromium 并实时显示进度条。
+
+---
+
+## 版本兼容性
+
+| 运行环境 | 兼容要求 | 说明 |
+|---|---|---|
+| **`@deepseek-ai/dsh`** | **`>=0.3.0-rc.1`** | 已对照最新 **`0.3.0-rc.4`** 核验对齐 |
+| **Node.js** | **`>=22`** | 原生 ESM 与现代运行时支持 |
+| **DSH Profile** | **`web` / `desktop`** | Web 与 Desktop 桌面端行为一致 |
+
+---
+
+## 快速安装
+
+### 通过 npm 官方源安装
 
 ```bash
-# 为 Web Profile 安装
+# Web 模式
 dsh plugin --profile web add dsh-pilot-browser
 
-# 为 Desktop Profile 安装
+# Desktop 桌面端模式
 dsh plugin --profile desktop add dsh-pilot-browser
 ```
 
-> 本地源码联调可通过 `dsh plugin --profile web add "link:$(pwd)"` 挂载；发布至 npm 的步骤请参阅 [发布指南 (`docs/PUBLISHING.md`)](docs/PUBLISHING.md)。
+### 本地源码联调安装
+
+```bash
+git clone https://github.com/LeafRider058/dsh-pilot-browser.git
+cd dsh-pilot-browser
+npm install
+npm run build
+dsh plugin --profile web add "link:$(pwd)"
+```
 
 ---
 
-## 已实现的 AI 浏览器工具（11 个）
+## AI 浏览器工具列表（11 个）
 
-`pilot_browser_open` · `pilot_browser_snapshot` · `pilot_browser_click` · `pilot_browser_type` · `pilot_browser_hover` · `pilot_browser_scroll` · `pilot_browser_press` · `pilot_browser_tabs` · `pilot_browser_wait` · `pilot_browser_eval` · `pilot_browser_request_human`
+| 工具名 | 能力说明 |
+|---|---|
+| `pilot_browser_open` | 在右侧边栏打开指定 URL 并自动唤起/聚焦标签页 |
+| `pilot_browser_snapshot` | 提取页面 ARIA/DOM 可交互元素 `[ref]`（如 `e1`）与精简文本摘要 |
+| `pilot_browser_click` | 按 `[ref]` 或坐标使用独立虚拟鼠标点击目标元素 |
+| `pilot_browser_type` | 向目标元素或当前焦点输入文本（支持中文、清空重填与回车提交） |
+| `pilot_browser_hover` | 移动虚拟鼠标悬停至指定元素 |
+| `pilot_browser_scroll` | 上/下/左/右滚动页面并返回当前滚动位置 |
+| `pilot_browser_press` | 发送键盘按键或组合快捷键（如 `Enter`、`Escape`、`Control+a`） |
+| `pilot_browser_tabs` | 列出、新建、切换或关闭当前会话的浏览器标签页 |
+| `pilot_browser_wait` | 等待选择器可见、文本出现、URL 匹配或固定延时 |
+| `pilot_browser_eval` | 在页面上下文中执行可序列化的 JavaScript 检查表达式 |
+| `pilot_browser_request_human` | 暂停 AI 操作并呼唤用户在侧边栏中手动接管处理 |
+
+---
+
+## 可选环境变量
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `DSH_PILOT_BROWSER_EXECUTABLE` | 未设置 | 指定自定义 Chrome/Edge/Chromium 可执行文件路径 |
+| `DSH_PILOT_BROWSER_ALLOWED_ORIGINS` | 未设置 | 额外允许访问本地 HTTP/WS 路由的 Origin（逗号分隔） |
+| `DSH_PILOT_BROWSER_CLAIM_SLOT` | `0` | 设为 `1` 时向 `ctx.browserUse` 注册独占槽位 |
 
 ---
 
@@ -52,12 +95,8 @@ npm run smoke:hud      # 验证 AgentStatusTracker、深度思考状态、动作
 
 ---
 
-## 开发路线图
+## 相关文档
 
-- [x] **Phase 0**：GitHub 仓库初始化与架构设计计划书定稿
-- [x] **Phase 1**：Cordis 双半身插件脚手架、本机 Chrome/Edge 自动探测、`BrowserSessionManager`、CDP Screencast 实时串流、Canvas 交互画布（地址栏、前进/后退/刷新、鼠标滚轮与中文 IME 透传）
-- [x] **Phase 2**：11 个 `pilot_browser_*` AI 工具集、ARIA + Ref 混合快照、60fps 贝塞尔独立虚拟鼠标与点击涟漪
-- [x] **Phase 3**：`AgentStatusTracker`、流光呼吸边框、磨砂玻璃状态胶囊（“正在深度思考…”等）、迷你动作轨迹与人机无缝接管闭环
-- [x] **Phase 4**：Chromium 缺失一键下载兜底、GitHub Actions CI/CD 自动发版工作流、插件市场索引与 `v0.1.0` 发布就绪
-
-相关文档：[插件设计计划书 (`docs/DESIGN_PLAN.md`)](docs/DESIGN_PLAN.md) · [发布指南 (`docs/PUBLISHING.md`)](docs/PUBLISHING.md) · [更新日志 (`CHANGELOG.md`)](CHANGELOG.md)
+- [架构设计文档 (`docs/DESIGN_PLAN.md`)](docs/DESIGN_PLAN.md)
+- [npm 发布指南 (`docs/PUBLISHING.md`)](docs/PUBLISHING.md)
+- [更新日志 (`CHANGELOG.md`)](CHANGELOG.md)

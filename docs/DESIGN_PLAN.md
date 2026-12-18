@@ -1,8 +1,8 @@
-# `dsh-pilot-browser` 插件设计计划书
+# `dsh-pilot-browser` 架构设计文档
 
 > 目标平台：**DeepSeek Harness (`@deepseek-ai/dsh` >= 0.3.0-rc.1)**  
 > 插件包名：`dsh-pilot-browser`（npm 官方源公开发布，MIT 开源协议）  
-> 文档版本：v1.0（设计规划阶段）
+> 文档版本：v0.1.0（架构设计说明）
 
 ---
 
@@ -319,19 +319,7 @@ dsh plugin --profile desktop add dsh-pilot-browser
 
 ---
 
-## 7. 分阶段开发里程碑与验收标准
-
-| 阶段 | 目标 | 核心交付物 | 验收标准 |
-|---|---|---|---|
-| **Phase 0（当前）** | 仓库初始化与架构定稿 | GitHub 仓库、`README.md`、`docs/DESIGN_PLAN.md` | 计划书评审通过 |
-| **Phase 1** | 插件骨架与基础侧边栏串流 | 双半身构建脚手架、`BrowserSessionManager`、`ScreencastService`、Canvas 渲染、地址栏与人工鼠标透传 | `dsh plugin add link:` 成功挂载；侧边栏可打开 `github.com` / `bilibili.com` 并流畅手动点击/输入 |
-| **Phase 2** | AI 工具集与独立虚拟鼠标 | 11 个 `pilot_browser_*` 工具、ARIA+Ref 快照、虚拟光标贝塞尔动效、元素聚焦框与点击涟漪 | AI 可独立完成“打开网页→搜索→点击结果”，期间不抢占本机物理鼠标 |
-| **Phase 3** | Antigravity 交互状态 HUD 与人机接管 | `AgentStatusTracker`、流光呼吸边框、磨砂玻璃状态胶囊、迷你动作轨迹、“接管 / 交回 AI”闭环 | 对话思考时实时显示“正在深度思考…”，操作时显示对应动作，遇登录可无缝接管并交回 |
-| **Phase 4** | 零门槛浏览器探测、测试与 npm 发布 | 本机 Chrome/Edge 自动探测 + 一键下载兜底、CI/CD 工作流、`0.1.0` 发布至 npm 官方源 | 普通用户执行 `dsh plugin --profile web add dsh-pilot-browser` 零报错安装可用 |
-
----
-
-## 8. 潜在风险与应对策略
+## 7. 潜在风险与应对策略
 
 1. **DSH `0.3.0-rc.x` 内部 API 演进风险**：
    - *应对*：在 Host 与 Client 端均建立一层轻量 Adapter（`src/host/dsh-adapter.ts`、`src/client/dsh-adapter.ts`），隔离 `ctx.sidebarRightTabs`、`ctx.tools`、`ctx.webServer` 等外部接口，降低上游小版本升级时的维护成本。
