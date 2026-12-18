@@ -3,8 +3,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
-import { STATUS_PATH, WS_PATH, type ClientMessage, type HostMessage } from '../shared/protocol.ts'
+import { INSTALL_BROWSER_PATH, STATUS_PATH, WS_PATH, type ClientMessage, type HostMessage } from '../shared/protocol.ts'
 import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-tracker.ts'
+import { BrowserInstaller } from './browser-installer.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 import { checkLocalAccess, parseExtraOrigins, refuseUpgrade } from './local-auth.ts'
@@ -30,6 +31,9 @@ export interface HostWebServerLike {
 export interface HostContextLike extends AgentEventBusLike {
   webServer: HostWebServerLike
   tools?: ToolRegistryLike
+  browserUse?: {
+    register?(name: string): () => void | Promise<void>
+  }
   inject?(services: string[], callback: (scope: HostContextLike) => void): () => void
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): () => void
 }
@@ -45,6 +49,7 @@ function sendJson(ws: WebSocket, msg: HostMessage): void {
 
 export function apply(ctx: HostContextLike): void {
   const manager = new BrowserSessionManager()
+  const installer = new BrowserInstaller()
   const tracker = new AgentStatusTracker(manager)
   const disposeTracker = tracker.attach(ctx)
   const allowedOrigins = parseExtraOrigins(process.env.DSH_PILOT_BROWSER_ALLOWED_ORIGINS)
@@ -52,6 +57,16 @@ export function apply(ctx: HostContextLike): void {
   const alive = new WeakMap<WebSocket, boolean>()
   const tabSockets = new Map<string, WebSocket>()
   const sessionSubscribers = new Map<string, Set<WebSocket>>()
+
+  const disposeInstallerSub = installer.subscribe((install, browser) => {
+    for (const client of wss.clients) {
+      sendJson(client, {
+        type: 'browser_install_state',
+        install,
+        ...(browser ? { browser } : {}),
+      })
+    }
+  })
 
   manager.onRevealTab = (sessionId, tabId, url) => {
     const subs = sessionSubscribers.get(sessionId)
@@ -267,9 +282,11 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        phase: 3,
+        version: '0.1.0',
+        phase: 4,
         toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
+        install: installer.getState(),
         runtime: manager.stats(),
       }
       res.writeHead(200, {
@@ -277,6 +294,34 @@ export function apply(ctx: HostContextLike): void {
         'cache-control': 'no-store',
       })
       res.end(JSON.stringify(payload))
+    },
+  })
+
+  const disposeInstallRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: INSTALL_BROWSER_PATH,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      const access = checkLocalAccess(req, allowedOrigins)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      if (req.method === 'POST') {
+        void installer.startInstall()
+        res.writeHead(202, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        res.end(JSON.stringify({ install: installer.getState(), browser: manager.detectBrowser() }))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(JSON.stringify({ install: installer.getState(), browser: manager.detectBrowser() }))
     },
   })
 
@@ -310,13 +355,27 @@ export function apply(ctx: HostContextLike): void {
     disposeTools = registerPilotBrowserTools(ctx.tools, manager, tracker)
   }
 
+  let disposeBrowserUse: (() => void | Promise<void>) | null = null
+  if (process.env.DSH_PILOT_BROWSER_CLAIM_SLOT === '1' && typeof ctx.inject === 'function') {
+    ctx.inject(['browserUse'], (scope) => {
+      if (scope.browserUse?.register) {
+        disposeBrowserUse = scope.browserUse.register('pilot-browser')
+        scope.effect(() => () => disposeBrowserUse?.(), 'dsh-pilot-browser: browserUse')
+      }
+    })
+  }
+
   ctx.effect(() => async () => {
     clearInterval(heartbeat)
+    disposeInstallerSub()
+    installer.dispose()
     disposeTracker()
+    await disposeBrowserUse?.()
     disposeTools?.()
     disposeTools = null
     sessionSubscribers.clear()
     disposeUpgrade()
+    disposeInstallRoute()
     disposeStatus()
     for (const client of wss.clients) {
       try {

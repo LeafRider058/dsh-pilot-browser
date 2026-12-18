@@ -4,6 +4,14 @@ export const PLUGIN_ID = 'dsh-pilot-browser'
 export const TAB_KIND = 'pilot-browser'
 export const WS_PATH = '/pilot-browser/ws'
 export const STATUS_PATH = '/api/dsh-pilot-browser/status'
+export const INSTALL_BROWSER_PATH = '/api/dsh-pilot-browser/install-browser'
+
+export interface BrowserInstallState {
+  readonly status: 'idle' | 'installing' | 'succeeded' | 'failed'
+  readonly percent: number
+  readonly message: string
+  readonly error?: string
+}
 
 export type ControlMode = 'human' | 'ai'
 
@@ -145,6 +153,7 @@ export type HostMessage =
   | { readonly type: 'cursor_event'; readonly cursor: CursorEventPayload }
   | { readonly type: 'action_log'; readonly entries: readonly ActionLogEntry[] }
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
+  | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'error'; readonly code: string; readonly message: string }
 
 /**

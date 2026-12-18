@@ -1,6 +1,12 @@
 /** Lightweight external store shared between PilotBrowserBody and PilotBrowserTitle. */
 
-import type { ActionLogEntry, BrowserDetectResult, HudState, TabNavState } from '../shared/protocol.ts'
+import type {
+  ActionLogEntry,
+  BrowserDetectResult,
+  BrowserInstallState,
+  HudState,
+  TabNavState,
+} from '../shared/protocol.ts'
 
 export interface ClientTabSnapshot {
   readonly navState: TabNavState
@@ -8,6 +14,7 @@ export interface ClientTabSnapshot {
   readonly actionLog: readonly ActionLogEntry[]
   readonly connected: boolean
   readonly browser?: BrowserDetectResult
+  readonly installState?: BrowserInstallState
   readonly hostError?: string
 }
 

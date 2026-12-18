@@ -4,6 +4,8 @@ import {
   decodeScreencastFrame,
   WS_PATH,
   type ActionLogEntry,
+  type BrowserDetectResult,
+  type BrowserInstallState,
   type ClientMessage,
   type CursorEventPayload,
   type HostMessage,
@@ -23,6 +25,7 @@ export interface WsClientCallbacks {
   readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
+  readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
   readonly onHostError: (message: string) => void
   readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
 }
@@ -85,6 +88,7 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'hud_state') this.cb.onHudState(msg)
           else if (msg.type === 'cursor_event') this.cb.onCursorEvent?.(msg.cursor)
           else if (msg.type === 'action_log') this.cb.onActionLog?.(msg.entries)
+          else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
         } catch {
           // ignore malformed messages

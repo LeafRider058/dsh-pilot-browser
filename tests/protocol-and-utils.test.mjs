@@ -14,6 +14,7 @@ import { normalizeAddressInput, extractHostLabel } from '../src/host/url-utils.t
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
 import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
+import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
 import { apply as applyHost } from '../lib/index.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -249,4 +250,58 @@ test('AgentStatusTracker translates agent lifecycle & thinking stream into HUD s
 
   dispose()
   assert.ok(hudHistory.length >= 3)
+})
+
+test('parseInstallPercent extracts progress percentage safely', () => {
+  assert.equal(parseInstallPercent('Downloading Chromium 136.0... 42%'), 42)
+  assert.equal(parseInstallPercent('100% completed'), 100)
+  assert.equal(parseInstallPercent('no percent here'), null)
+})
+
+test('BrowserInstaller transitions cleanly through installing -> succeeded and failed', async () => {
+  let detectedFound = false
+  const updates = []
+  const okInstaller = new BrowserInstaller({
+    detector: () => ({
+      found: detectedFound,
+      executablePath: detectedFound ? '/usr/bin/chromium' : null,
+      source: detectedFound ? 'playwright-cache' : 'none',
+      installCommand: 'npx playwright-core install chromium',
+    }),
+    runner: async ({ onProgress }) => {
+      onProgress(25, '25%')
+      onProgress(80, '80%')
+      detectedFound = true
+    },
+  })
+  okInstaller.subscribe((s) => updates.push(s.status))
+  const finalOk = await okInstaller.startInstall()
+  assert.equal(finalOk.status, 'succeeded')
+  assert.equal(finalOk.percent, 100)
+  assert.ok(updates.includes('installing'))
+  assert.equal(updates[updates.length - 1], 'succeeded')
+
+  const failInstaller = new BrowserInstaller({
+    detector: () => ({
+      found: false,
+      executablePath: null,
+      source: 'none',
+      installCommand: 'npx playwright-core install chromium',
+    }),
+    runner: async () => {
+      throw new Error('network timeout')
+    },
+  })
+  const finalFail = await failInstaller.startInstall()
+  assert.equal(finalFail.status, 'failed')
+  assert.match(finalFail.error || '', /network timeout/)
+})
+
+test('market/index.json is valid Format 1 and matches package.json version', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  const idx = JSON.parse(readFileSync(join(root, 'market', 'index.json'), 'utf8'))
+  assert.equal(idx.format, 1)
+  assert.equal(idx.plugins[0].name, pkg.name)
+  assert.equal(idx.plugins[0].versions[0].version, pkg.version)
+  assert.equal(idx.plugins[0].versions[0].source.type, 'npm')
 })

@@ -288,6 +288,48 @@ const CSS_TEXT = `
   border-color: rgba(96, 165, 250, 0.45);
 }
 
+.dpb-install-btn {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(96, 165, 250, 0.6);
+  background: rgba(59, 130, 246, 0.25);
+  color: #dbeafe;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+
+.dpb-install-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.4);
+}
+
+.dpb-install-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.dpb-install-progress {
+  width: 240px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin: 8px 0;
+}
+
+.dpb-install-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+  transition: width 0.2s ease;
+}
+
+.dpb-install-msg {
+  font-size: 11.5px;
+  color: #93c5fd;
+  margin: 4px 0;
+}
+
 .dpb-error-banner {
   padding: 6px 12px;
   font-size: 12px;

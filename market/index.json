@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Pilot Browser Plugin Index",
+    "zh": "Pilot Browser 插件索引"
+  },
+  "description": {
+    "en": "Official plugin index for dsh-pilot-browser on DeepSeek Harness.",
+    "zh": "DeepSeek Harness 侧边浏览器插件 dsh-pilot-browser 官方索引。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-pilot-browser",
+      "title": {
+        "en": "Pilot Browser",
+        "zh": "Pilot Browser 侧边浏览器"
+      },
+      "description": {
+        "en": "Antigravity-style interactive AI sidebar browser for DSH: unrestricted web rendering, 60fps virtual cursor, live status HUD, and human takeover.",
+        "zh": "Antigravity 风格 DSH 交互式 AI 侧边浏览器：任意网页无限制打开、60fps 独立虚拟鼠标、实时深度思考状态 HUD 与一键人机接管。"
+      },
+      "author": "LeafRider058",
+      "homepage": "https://github.com/LeafRider058/dsh-pilot-browser#readme",
+      "repository": {
+        "url": "https://github.com/LeafRider058/dsh-pilot-browser"
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797590400,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}

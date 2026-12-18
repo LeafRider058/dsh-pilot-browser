@@ -13,6 +13,7 @@ import {
   type SyntheticEvent,
   type WheelEvent,
 } from 'react'
+import { INSTALL_BROWSER_PATH } from '../../shared/protocol.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
@@ -130,6 +131,13 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
           actionLog: entries,
+        }))
+      },
+      onBrowserInstallState: (installState, browser) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          installState,
+          ...(browser ? { browser } : {}),
         }))
       },
       onHostError: (message) => {
@@ -284,7 +292,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     if (text) wsRef.current?.insertText(text)
   }
 
-  const { navState, hud, actionLog, connected, browser, hostError } = snap
+  const { navState, hud, actionLog, connected, browser, installState, hostError } = snap
   const hasUrl = Boolean(navState.url)
   const displayError = navState.error || hostError
   const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
@@ -437,9 +445,30 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
               <>
                 <p className="dpb-start-title">未检测到本机 Chromium 内核</p>
                 <p className="dpb-start-sub">
-                  请安装 Google Chrome / Microsoft Edge，或在终端运行：
-                  <br />
-                  <code>{browser.installCommand}</code>
+                  点击下方按钮自动下载轻量 Chromium 内核，或安装 Chrome / Edge：
+                </p>
+                <button
+                  type="button"
+                  className="dpb-install-btn"
+                  disabled={installState?.status === 'installing'}
+                  onClick={() => {
+                    void fetch(INSTALL_BROWSER_PATH, { method: 'POST' })
+                  }}
+                >
+                  {installState?.status === 'installing'
+                    ? `正在下载 (${installState.percent}%)…`
+                    : '一键下载 Chromium 内核'}
+                </button>
+                {installState?.status === 'installing' && (
+                  <div className="dpb-install-progress">
+                    <div className="dpb-install-bar" style={{ width: `${installState.percent}%` }} />
+                  </div>
+                )}
+                {installState?.message && installState.status !== 'idle' && (
+                  <p className="dpb-install-msg">{installState.message}</p>
+                )}
+                <p className="dpb-start-sub">
+                  或手动在终端运行：<code>{browser.installCommand}</code>
                 </p>
               </>
             ) : (
