@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build & distribution artifacts
+lib/
+dist/
+coverage/
+*.tgz
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Local DSH / Playwright dev caches
+.dsh-dev/
+.playwright-cache/
