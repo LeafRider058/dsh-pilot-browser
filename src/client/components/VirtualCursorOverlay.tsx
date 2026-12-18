@@ -1,0 +1,203 @@
+/** 60fps cubic-Bezier virtual cursor, element focus ring, and click ripple overlay. */
+
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
+import type { CursorEventPayload, ElementBBox } from '../../shared/protocol.ts'
+
+export interface VirtualCursorHandle {
+  pushEvent(cursor: CursorEventPayload): void
+}
+
+export interface VirtualCursorOverlayProps {
+  readonly ref?: Ref<VirtualCursorHandle>
+  readonly getRemoteViewport: () => { readonly width: number; readonly height: number }
+}
+
+interface RippleEntry {
+  readonly id: number
+  readonly xPct: number
+  readonly yPct: number
+}
+
+function easeOutCubic(t: number): number {
+  return 1 - Math.pow(1 - t, 3)
+}
+
+function cubicBezierPoint(
+  t: number,
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  p3: { x: number; y: number },
+): { x: number; y: number } {
+  const u = 1 - t
+  const tt = t * t
+  const uu = u * u
+  const uuu = uu * u
+  const ttt = tt * t
+  return {
+    x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y,
+  }
+}
+
+export function VirtualCursorOverlay({ ref, getRemoteViewport }: VirtualCursorOverlayProps): ReactNode {
+  const [visible, setVisible] = useState(false)
+  const [posPct, setPosPct] = useState<{ x: number; y: number }>({ x: 50, y: 50 })
+  const [badge, setBadge] = useState<string | undefined>(undefined)
+  const [focusBBox, setFocusBBox] = useState<ElementBBox | undefined>(undefined)
+  const [ripples, setRipples] = useState<RippleEntry[]>([])
+
+  const posRef = useRef<{ x: number; y: number }>({ x: 400, y: 360 })
+  const animRef = useRef<number | null>(null)
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const rippleIdRef = useRef(0)
+
+  const scheduleAutoHide = (): void => {
+    if (hideTimerRef.current !== null) clearTimeout(hideTimerRef.current)
+    hideTimerRef.current = setTimeout(() => {
+      hideTimerRef.current = null
+      setVisible(false)
+      setBadge(undefined)
+    }, 4000)
+  }
+
+  const toPct = (x: number, y: number): { x: number; y: number } => {
+    const vp = getRemoteViewport()
+    const w = Math.max(1, vp.width)
+    const h = Math.max(1, vp.height)
+    return {
+      x: Math.max(0, Math.min(100, (x / w) * 100)),
+      y: Math.max(0, Math.min(100, (y / h) * 100)),
+    }
+  }
+
+  useImperativeHandle(ref, () => ({
+    pushEvent(cursor: CursorEventPayload): void {
+      if (cursor.action === 'hide') {
+        setVisible(false)
+        setBadge(undefined)
+        setFocusBBox(undefined)
+        return
+      }
+
+      setVisible(true)
+      scheduleAutoHide()
+
+      if (cursor.label) {
+        setBadge(cursor.label)
+      }
+
+      if (cursor.bbox) {
+        setFocusBBox(cursor.bbox)
+        if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current)
+        focusTimerRef.current = setTimeout(() => {
+          focusTimerRef.current = null
+          setFocusBBox(undefined)
+        }, 900)
+      }
+
+      if (cursor.action === 'click') {
+        posRef.current = { x: cursor.x, y: cursor.y }
+        const pct = toPct(cursor.x, cursor.y)
+        setPosPct(pct)
+        rippleIdRef.current += 1
+        const id = rippleIdRef.current
+        setRipples((prev) => [...prev.slice(-4), { id, xPct: pct.x, yPct: pct.y }])
+        setTimeout(() => {
+          setRipples((prev) => prev.filter((r) => r.id !== id))
+        }, 550)
+        return
+      }
+
+      if (cursor.action === 'type' || cursor.action === 'scroll') {
+        posRef.current = { x: cursor.x, y: cursor.y }
+        setPosPct(toPct(cursor.x, cursor.y))
+        return
+      }
+
+      // Smooth cubic-Bezier glide for 'move' and 'hover'
+      if (animRef.current !== null) {
+        cancelAnimationFrame(animRef.current)
+        animRef.current = null
+      }
+      const start = { ...posRef.current }
+      const end = { x: cursor.x, y: cursor.y }
+      const dx = end.x - start.x
+      const dy = end.y - start.y
+      const duration = Math.max(80, Math.min(500, cursor.durationMs ?? 220))
+      const arcOffset = Math.max(-36, Math.min(36, dx * 0.12))
+      const p1 = { x: start.x + dx * 0.35, y: start.y + dy * 0.15 - arcOffset }
+      const p2 = { x: start.x + dx * 0.75, y: start.y + dy * 0.9 + arcOffset * 0.5 }
+      const t0 = performance.now()
+
+      const tick = (now: number): void => {
+        const rawT = Math.min(1, (now - t0) / duration)
+        const eased = easeOutCubic(rawT)
+        const pt = cubicBezierPoint(eased, start, p1, p2, end)
+        posRef.current = pt
+        setPosPct(toPct(pt.x, pt.y))
+        if (rawT < 1) {
+          animRef.current = requestAnimationFrame(tick)
+        } else {
+          animRef.current = null
+        }
+      }
+      animRef.current = requestAnimationFrame(tick)
+    },
+  }), [getRemoteViewport])
+
+  useEffect(() => {
+    return () => {
+      if (animRef.current !== null) cancelAnimationFrame(animRef.current)
+      if (hideTimerRef.current !== null) clearTimeout(hideTimerRef.current)
+      if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current)
+    }
+  }, [])
+
+  const vp = getRemoteViewport()
+  const vpW = Math.max(1, vp.width)
+  const vpH = Math.max(1, vp.height)
+
+  return (
+    <div className="dpb-cursor-layer" aria-hidden="true">
+      {focusBBox && (
+        <div
+          className="dpb-focus-ring"
+          style={{
+            left: `${(focusBBox.x / vpW) * 100}%`,
+            top: `${(focusBBox.y / vpH) * 100}%`,
+            width: `${(focusBBox.width / vpW) * 100}%`,
+            height: `${(focusBBox.height / vpH) * 100}%`,
+          }}
+        />
+      )}
+
+      {ripples.map((r) => (
+        <div
+          key={r.id}
+          className="dpb-click-ripple"
+          style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
+        />
+      ))}
+
+      {visible && (
+        <div
+          className="dpb-cursor-pointer"
+          style={{ left: `${posPct.x}%`, top: `${posPct.y}%` }}
+        >
+          <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
+            <path
+              d="M2.5 1.8L17.2 10.6L10.3 12.4L7.2 19.2L2.5 1.8Z"
+              fill="#60a5fa"
+              stroke="#0f172a"
+              strokeWidth="1.6"
+              strokeLinejoin="round"
+            />
+          </svg>
+          {badge && <span className="dpb-cursor-badge">{badge}</span>}
+        </div>
+      )}
+    </div>
+  )
+}

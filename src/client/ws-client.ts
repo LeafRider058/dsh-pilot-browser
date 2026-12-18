@@ -4,6 +4,7 @@ import {
   decodeScreencastFrame,
   WS_PATH,
   type ClientMessage,
+  type CursorEventPayload,
   type HostMessage,
   type KeyEventKind,
   type MouseActionKind,
@@ -19,6 +20,7 @@ export interface WsClientCallbacks {
   readonly onAttached: (msg: Extract<HostMessage, { type: 'attached' }>) => void
   readonly onNavState: (msg: Extract<HostMessage, { type: 'nav_state' }>) => void
   readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
+  readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onHostError: (message: string) => void
   readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
 }
@@ -79,6 +81,7 @@ export class PilotBrowserWsClient {
           if (msg.type === 'attached') this.cb.onAttached(msg)
           else if (msg.type === 'nav_state') this.cb.onNavState(msg)
           else if (msg.type === 'hud_state') this.cb.onHudState(msg)
+          else if (msg.type === 'cursor_event') this.cb.onCursorEvent?.(msg.cursor)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
         } catch {
           // ignore malformed messages

@@ -1,8 +1,9 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
-import type { BrowserDetectResult, ControlMode, HudState, TabNavState } from '../shared/protocol.ts'
+import type { BrowserDetectResult, ControlMode, CursorEventPayload, HudState, TabNavState } from '../shared/protocol.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
+import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
 import { extractHostLabel, normalizeAddressInput } from './url-utils.ts'
 
@@ -13,11 +14,14 @@ export interface ManagedTab {
   readonly page: Page
   readonly cdp: CDPSession
   readonly screencast: ScreencastController
+  readonly refMap: Map<string, SnapshotRefTarget>
+  cursorPos: { x: number; y: number }
   viewport: { width: number; height: number; dpr: number }
   navState: TabNavState
   hud: HudState
   onNavState?: (state: TabNavState) => void
   onHudState?: (hud: HudState) => void
+  onCursorEvent?: (cursor: CursorEventPayload) => void
   onFrame?: (frame: Uint8Array) => void
 }
 
@@ -35,6 +39,7 @@ export class BrowserSessionManager {
   private launching: Promise<Browser> | null = null
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly tabs = new Map<string, ManagedTab>()
+  private readonly activeTabBySession = new Map<string, string>()
   private disposed = false
 
   detectBrowser(): BrowserDetectResult {
@@ -136,6 +141,8 @@ export class BrowserSessionManager {
       page,
       cdp,
       screencast,
+      refMap: new Map(),
+      cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
       viewport: vp,
       navState: {
         url: '',
@@ -224,12 +231,65 @@ export class BrowserSessionManager {
     })
 
     this.tabs.set(key, managed)
+    this.activeTabBySession.set(sessionId, tabId)
     await screencast.start()
     return managed
   }
 
   getTab(sessionId: string, tabId: string): ManagedTab | undefined {
     return this.tabs.get(`${sessionId}:${tabId}`)
+  }
+
+  getActiveTab(sessionId: string): ManagedTab | undefined {
+    const activeId = this.activeTabBySession.get(sessionId)
+    if (activeId) {
+      const tab = this.tabs.get(`${sessionId}:${activeId}`)
+      if (tab && !tab.page.isClosed()) return tab
+    }
+    for (const tab of this.tabs.values()) {
+      if (tab.sessionId === sessionId && !tab.page.isClosed()) {
+        this.activeTabBySession.set(sessionId, tab.tabId)
+        return tab
+      }
+    }
+    return undefined
+  }
+
+  async ensureActiveTab(sessionId: string, tabId?: string): Promise<ManagedTab> {
+    if (tabId) {
+      return this.ensureTab(sessionId, tabId)
+    }
+    const active = this.getActiveTab(sessionId)
+    if (active) return active
+    return this.ensureTab(sessionId, 'pilot-main')
+  }
+
+  setActiveTab(sessionId: string, tabId: string): ManagedTab | undefined {
+    const tab = this.getTab(sessionId, tabId)
+    if (!tab || tab.page.isClosed()) return undefined
+    this.activeTabBySession.set(sessionId, tabId)
+    return tab
+  }
+
+  listTabs(sessionId: string): Array<{ tabId: string; url: string; title: string; active: boolean }> {
+    const activeId = this.activeTabBySession.get(sessionId)
+    const out: Array<{ tabId: string; url: string; title: string; active: boolean }> = []
+    for (const tab of this.tabs.values()) {
+      if (tab.sessionId === sessionId && !tab.page.isClosed()) {
+        out.push({
+          tabId: tab.tabId,
+          url: tab.navState.url,
+          title: tab.navState.title,
+          active: tab.tabId === activeId,
+        })
+      }
+    }
+    return out
+  }
+
+  emitCursor(tab: ManagedTab, cursor: CursorEventPayload): void {
+    tab.cursorPos = { x: cursor.x, y: cursor.y }
+    tab.onCursorEvent?.(cursor)
   }
 
   setHud(

@@ -129,6 +129,74 @@ const CSS_TEXT = `
   box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.55);
 }
 
+.dpb-viewport-wrap[data-phase="observing"] {
+  box-shadow: inset 0 0 0 1.5px rgba(167, 139, 250, 0.65);
+}
+
+.dpb-viewport-wrap[data-phase="acting"] {
+  box-shadow: inset 0 0 0 1.5px rgba(56, 189, 248, 0.72), inset 0 0 22px rgba(56, 189, 248, 0.12);
+}
+
+.dpb-viewport-wrap[data-phase="waiting_human"] {
+  box-shadow: inset 0 0 0 2px rgba(245, 158, 11, 0.8), inset 0 0 24px rgba(245, 158, 11, 0.14);
+}
+
+.dpb-cursor-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 4;
+}
+
+.dpb-cursor-pointer {
+  position: absolute;
+  transform: translate(-2px, -2px);
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.55));
+  will-change: left, top;
+}
+
+.dpb-cursor-badge {
+  position: absolute;
+  left: 16px;
+  top: 14px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(96, 165, 250, 0.5);
+  color: #e2e8f0;
+  font-size: 10.5px;
+  white-space: nowrap;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dpb-focus-ring {
+  position: absolute;
+  border-radius: 6px;
+  border: 1.5px solid rgba(96, 165, 250, 0.9);
+  background: rgba(96, 165, 250, 0.12);
+  box-shadow: 0 0 12px rgba(96, 165, 250, 0.35);
+  transition: left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
+}
+
+.dpb-click-ripple {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  margin-top: -6px;
+  border-radius: 50%;
+  border: 2px solid rgba(96, 165, 250, 0.95);
+  animation: dpb-ripple 0.55s ease-out forwards;
+}
+
+@keyframes dpb-ripple {
+  0% { transform: scale(0.5); opacity: 0.95; }
+  100% { transform: scale(3.4); opacity: 0; }
+}
+
 .dpb-canvas {
   width: 100%;
   height: 100%;
@@ -245,6 +313,21 @@ const CSS_TEXT = `
 .dpb-hud-pill[data-phase="navigating"] .dpb-hud-dot {
   background: #60a5fa;
   animation: dpb-pulse 1s infinite ease-in-out;
+}
+
+.dpb-hud-pill[data-phase="observing"] .dpb-hud-dot {
+  background: #a78bfa;
+  animation: dpb-pulse 1s infinite ease-in-out;
+}
+
+.dpb-hud-pill[data-phase="acting"] .dpb-hud-dot {
+  background: #38bdf8;
+  animation: dpb-pulse 0.8s infinite ease-in-out;
+}
+
+.dpb-hud-pill[data-phase="waiting_human"] .dpb-hud-dot {
+  background: #f59e0b;
+  animation: dpb-pulse 0.9s infinite ease-in-out;
 }
 
 @keyframes dpb-pulse {

@@ -7,6 +7,7 @@ import { STATUS_PATH, WS_PATH, type ClientMessage, type HostMessage } from '../s
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 import { checkLocalAccess, parseExtraOrigins, refuseUpgrade } from './local-auth.ts'
+import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
 
 export const name = 'pilot-browser'
 export const inject = ['webServer']
@@ -27,6 +28,8 @@ export interface HostWebServerLike {
 
 export interface HostContextLike {
   webServer: HostWebServerLike
+  tools?: ToolRegistryLike
+  inject?(services: string[], callback: (scope: HostContextLike) => void): () => void
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): () => void
 }
 
@@ -73,6 +76,7 @@ export function apply(ctx: HostContextLike): void {
         boundTab.onFrame = undefined
         boundTab.onNavState = undefined
         boundTab.onHudState = undefined
+        boundTab.onCursorEvent = undefined
       }
       boundTab = null
     }
@@ -94,6 +98,9 @@ export function apply(ctx: HostContextLike): void {
       }
       tab.onHudState = (hud) => {
         sendJson(ws, { type: 'hud_state', hud })
+      }
+      tab.onCursorEvent = (cursor) => {
+        sendJson(ws, { type: 'cursor_event', cursor })
       }
     }
 
@@ -208,7 +215,8 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        phase: 1,
+        phase: 2,
+        toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
         runtime: manager.stats(),
       }
@@ -235,8 +243,25 @@ export function apply(ctx: HostContextLike): void {
     },
   })
 
+  let disposeTools: (() => void) | null = null
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (scope) => {
+      if (scope.tools) {
+        disposeTools = registerPilotBrowserTools(scope.tools, manager)
+        scope.effect(() => () => {
+          disposeTools?.()
+          disposeTools = null
+        }, 'dsh-pilot-browser: tools')
+      }
+    })
+  } else if (ctx.tools) {
+    disposeTools = registerPilotBrowserTools(ctx.tools, manager)
+  }
+
   ctx.effect(() => async () => {
     clearInterval(heartbeat)
+    disposeTools?.()
+    disposeTools = null
     disposeUpgrade()
     disposeStatus()
     for (const client of wss.clients) {

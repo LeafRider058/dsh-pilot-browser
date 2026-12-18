@@ -16,6 +16,7 @@ import {
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
+import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
 
 export interface TabInfoLike {
   readonly tab: {
@@ -62,6 +63,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const imeRef = useRef<HTMLTextAreaElement | null>(null)
   const wsRef = useRef<PilotBrowserWsClient | null>(null)
+  const cursorRef = useRef<VirtualCursorHandle | null>(null)
   const remoteVpRef = useRef<{ width: number; height: number }>({ width: 800, height: 720 })
   const composingRef = useRef(false)
   const lastMoveAtRef = useRef(0)
@@ -118,6 +120,9 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           ...prev,
           hud: msg.hud,
         }))
+      },
+      onCursorEvent: (cursor) => {
+        cursorRef.current?.pushEvent(cursor)
       },
       onHostError: (message) => {
         updateTabSnapshot(tab.id, (prev) => ({
@@ -394,6 +399,11 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           onMouseUp={handleMouseUp}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
+        />
+
+        <VirtualCursorOverlay
+          ref={cursorRef}
+          getRemoteViewport={() => remoteVpRef.current}
         />
 
         {!hasUrl && (

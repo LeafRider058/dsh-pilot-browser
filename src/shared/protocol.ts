@@ -38,6 +38,26 @@ export interface HudState {
   readonly controlMode: ControlMode
 }
 
+export interface ElementBBox {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+export type CursorActionKind = 'move' | 'click' | 'hover' | 'type' | 'scroll' | 'hide'
+
+export interface CursorEventPayload {
+  readonly action: CursorActionKind
+  readonly x: number
+  readonly y: number
+  readonly label?: string
+  readonly bbox?: ElementBBox
+  readonly button?: MouseButtonKind
+  readonly deltaY?: number
+  readonly durationMs?: number
+}
+
 export type MouseActionKind = 'move' | 'down' | 'up' | 'wheel'
 export type MouseButtonKind = 'none' | 'left' | 'right' | 'middle'
 export type KeyEventKind = 'keyDown' | 'keyUp'
@@ -94,6 +114,7 @@ export type HostMessage =
     }
   | { readonly type: 'nav_state'; readonly navState: TabNavState }
   | { readonly type: 'hud_state'; readonly hud: HudState }
+  | { readonly type: 'cursor_event'; readonly cursor: CursorEventPayload }
   | { readonly type: 'error'; readonly code: string; readonly message: string }
 
 /**

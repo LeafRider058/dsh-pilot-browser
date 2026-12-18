@@ -12,6 +12,8 @@ import {
 } from '../src/shared/protocol.ts'
 import { normalizeAddressInput, extractHostLabel } from '../src/host/url-utils.ts'
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
+import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
+import { apply as applyHost } from '../lib/index.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = dirname(here)
@@ -93,6 +95,7 @@ test('built lib/client.js loads via __ModuleLoader__ and registers DSH sidebar s
     useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
     useEffect: () => {},
     useRef: (v) => ({ current: v }),
+    useImperativeHandle: () => {},
     useSyncExternalStore: (_sub, snap) => snap(),
   }
   const mockJsx = {
@@ -150,4 +153,48 @@ test('built lib/client.js loads via __ModuleLoader__ and registers DSH sidebar s
 
   for (const dispose of disposers) dispose()
   assert.equal(registeredTabs.length, 0)
+})
+
+test('host apply registers all 11 pilot_browser_* tools and disposes cleanly', async () => {
+  const registeredTools = new Map()
+  const cleanups = []
+
+  const mockHostCtx = {
+    webServer: {
+      register: () => () => {},
+      registerUpgrade: () => () => {},
+    },
+    inject(_deps, cb) {
+      cb(mockHostCtx)
+      return () => {}
+    },
+    tools: {
+      register(def) {
+        registeredTools.set(def.name, def)
+        return () => {
+          registeredTools.delete(def.name)
+        }
+      },
+    },
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return () => {}
+    },
+  }
+
+  applyHost(mockHostCtx)
+  assert.equal(registeredTools.size, 11)
+  for (const toolName of PILOT_TOOL_NAMES) {
+    const def = registeredTools.get(toolName)
+    assert.ok(def, `missing tool ${toolName}`)
+    assert.equal(typeof def.description, 'string')
+    assert.equal(typeof def.execute, 'function')
+    assert.equal(typeof def.output?.render, 'function')
+  }
+
+  for (const cleanup of cleanups.reverse()) {
+    await cleanup()
+  }
+  assert.equal(registeredTools.size, 0)
 })

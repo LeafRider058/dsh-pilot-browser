@@ -1,0 +1,674 @@
+/** 11 model-facing pilot_browser_* tools registered on DSH ctx.tools. */
+
+import type { BrowserSessionManager, ManagedTab } from './browser-session-manager.ts'
+import { capturePageSnapshot, resolveRefTarget } from './dom-snapshot.ts'
+import { aiClick, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
+
+export interface ToolRunContextLike {
+  readonly signal?: AbortSignal
+  readonly agent?: {
+    readonly sessionId?: string
+    readonly session?: { readonly id?: string }
+  }
+}
+
+export interface ToolDefinitionLike {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: {
+    readonly schema: Record<string, unknown>
+    render(args: unknown, value: unknown): Array<{ readonly type: 'text'; readonly text: string }>
+  }
+  execute(args: unknown, exec: ToolRunContextLike): Promise<unknown>
+  presentCall?(args: unknown): {
+    readonly card: 'generic'
+    readonly title: string
+    readonly kind?: 'other'
+    readonly rawInput?: unknown
+  }
+}
+
+export interface ToolRegistryLike {
+  register(definition: ToolDefinitionLike): () => void
+}
+
+export const PILOT_TOOL_NAMES = [
+  'pilot_browser_open',
+  'pilot_browser_snapshot',
+  'pilot_browser_click',
+  'pilot_browser_type',
+  'pilot_browser_hover',
+  'pilot_browser_scroll',
+  'pilot_browser_press',
+  'pilot_browser_tabs',
+  'pilot_browser_wait',
+  'pilot_browser_eval',
+  'pilot_browser_request_human',
+] as const
+
+function resolveSessionId(exec: ToolRunContextLike | undefined): string {
+  return exec?.agent?.session?.id || exec?.agent?.sessionId || 'default'
+}
+
+async function resolveTargetPoint(
+  tab: ManagedTab,
+  args: { readonly ref?: string; readonly x?: number; readonly y?: number },
+): Promise<{
+  readonly x: number
+  readonly y: number
+  readonly bbox?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly label?: string
+}> {
+  if (typeof args.ref === 'string' && args.ref.trim().length > 0) {
+    const resolved = await resolveRefTarget(tab, args.ref)
+    if (!resolved) {
+      throw new Error(`未找到引用元素 "${args.ref}"，请先调用 pilot_browser_snapshot 获取最新页面元素`)
+    }
+    return {
+      x: resolved.cx,
+      y: resolved.cy,
+      bbox: resolved.bbox,
+      label: resolved.name || resolved.role,
+    }
+  }
+  if (typeof args.x === 'number' && typeof args.y === 'number') {
+    return { x: Math.round(args.x), y: Math.round(args.y) }
+  }
+  throw new Error('必须提供有效的 ref（如 "e1"）或 (x, y) 坐标')
+}
+
+export function createPilotBrowserTools(manager: BrowserSessionManager): ToolDefinitionLike[] {
+  const openTool: ToolDefinitionLike = {
+    name: 'pilot_browser_open',
+    description: 'Open an HTTP(S) URL in the DSH right-sidebar browser without stealing host OS mouse/keyboard focus.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        url: { type: 'string', description: 'Target URL or domain (e.g. https://github.com)' },
+        tabId: { type: 'string', description: 'Optional tab ID; defaults to the active sidebar tab.' },
+        newTab: { type: 'boolean', description: 'If true, open in a new tab.' },
+      },
+      required: ['url'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          tabId: { type: 'string' },
+          url: { type: 'string' },
+          title: { type: 'string' },
+          error: { type: 'string' },
+        },
+        required: ['tabId', 'url', 'title'],
+      },
+      render: (_args, val) => {
+        const v = val as { tabId: string; url: string; title: string; error?: string }
+        if (v.error) return [{ type: 'text', text: `Failed to open ${v.url} (tab ${v.tabId}): ${v.error}` }]
+        return [{ type: 'text', text: `Opened "${v.title}" (${v.url}) in tab ${v.tabId}.` }]
+      },
+    },
+    presentCall: (args) => {
+      const a = args as { url?: string }
+      return { card: 'generic', title: `打开网页 ${a?.url ?? ''}`, kind: 'other', rawInput: args }
+    },
+    async execute(args, exec) {
+      const a = args as { url: string; tabId?: string; newTab?: boolean }
+      const sessionId = resolveSessionId(exec)
+      const targetTabId = a.newTab
+        ? (a.tabId || `pilot-${Date.now().toString(36)}`)
+        : a.tabId
+      const tab = await manager.ensureActiveTab(sessionId, targetTabId)
+      manager.setActiveTab(sessionId, tab.tabId)
+      await manager.navigate(tab, a.url)
+      return {
+        tabId: tab.tabId,
+        url: tab.navState.url,
+        title: tab.navState.title,
+        ...(tab.navState.error ? { error: tab.navState.error } : {}),
+      }
+    },
+  }
+
+  const snapshotTool: ToolDefinitionLike = {
+    name: 'pilot_browser_snapshot',
+    description:
+      'Inspect the current page structure, returning compact ARIA/DOM interactive elements with [ref] IDs (e1, e2...) and readable text summary.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        tabId: { type: 'string', description: 'Optional tab ID.' },
+        maxElements: { type: 'number', description: 'Max interactive elements to return (10-250, default 120).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string' },
+          title: { type: 'string' },
+          elementCount: { type: 'number' },
+          formattedText: { type: 'string' },
+        },
+        required: ['url', 'title', 'elementCount', 'formattedText'],
+      },
+      render: (_args, val) => {
+        const v = val as { formattedText: string }
+        return [{ type: 'text', text: v.formattedText }]
+      },
+    },
+    presentCall: () => ({ card: 'generic', title: '观察页面结构与可交互元素', kind: 'other' }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as { tabId?: string; maxElements?: number }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      manager.setHud(tab, 'observing', '正在观察页面结构…', 'ai')
+      try {
+        const snap = await capturePageSnapshot(tab, { maxElements: a.maxElements })
+        manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        return {
+          url: snap.url,
+          title: snap.title,
+          elementCount: snap.elements.length,
+          formattedText: snap.formattedText,
+        }
+      } catch (err) {
+        manager.setHud(tab, 'idle', '页面观察失败', 'ai')
+        throw err
+      }
+    },
+  }
+
+  const clickTool: ToolDefinitionLike = {
+    name: 'pilot_browser_click',
+    description: 'Click an interactive element by [ref] from snapshot (preferred) or (x, y) viewport coordinates using the virtual mouse.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ref: { type: 'string', description: 'Element ref from pilot_browser_snapshot, e.g. "e1".' },
+        x: { type: 'number', description: 'Fallback viewport X coordinate.' },
+        y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
+        clickCount: { type: 'number', description: '1 for single click, 2 for double click.' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          clicked: { type: 'boolean' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          label: { type: 'string' },
+          url: { type: 'string' },
+        },
+        required: ['clicked', 'x', 'y', 'url'],
+      },
+      render: (_args, val) => {
+        const v = val as { x: number; y: number; label?: string; url: string }
+        return [{ type: 'text', text: `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}` }]
+      },
+    },
+    presentCall: (args) => {
+      const a = args as { ref?: string; x?: number; y?: number }
+      return { card: 'generic', title: `点击元素 ${a?.ref ?? `(${a?.x}, ${a?.y})`}`, kind: 'other', rawInput: args }
+    },
+    async execute(args, exec) {
+      const a = (args ?? {}) as {
+        ref?: string
+        x?: number
+        y?: number
+        button?: 'left' | 'right' | 'middle'
+        clickCount?: number
+        tabId?: string
+      }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      const target = await resolveTargetPoint(tab, a)
+      await aiClick(manager, tab, {
+        x: target.x,
+        y: target.y,
+        bbox: target.bbox,
+        label: target.label,
+        button: a.button,
+        clickCount: a.clickCount,
+        signal: exec.signal,
+      })
+      return {
+        clicked: true,
+        x: target.x,
+        y: target.y,
+        ...(target.label ? { label: target.label } : {}),
+        url: tab.page.url(),
+      }
+    },
+  }
+
+  const typeTool: ToolDefinitionLike = {
+    name: 'pilot_browser_type',
+    description: 'Type text (supports Chinese/Unicode) into an element by [ref] or current focus, optionally clearing first or pressing Enter.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string', description: 'Text to type.' },
+        ref: { type: 'string', description: 'Optional element ref to focus first.' },
+        clear: { type: 'boolean', description: 'Clear existing input before typing.' },
+        submit: { type: 'boolean', description: 'Press Enter after typing.' },
+        tabId: { type: 'string' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          typed: { type: 'boolean' },
+          length: { type: 'number' },
+          submitted: { type: 'boolean' },
+        },
+        required: ['typed', 'length', 'submitted'],
+      },
+      render: (_args, val) => {
+        const v = val as { length: number; submitted: boolean }
+        return [{ type: 'text', text: `Typed ${v.length} character(s)${v.submitted ? ' and pressed Enter' : ''}.` }]
+      },
+    },
+    presentCall: (args) => {
+      const a = args as { ref?: string }
+      return { card: 'generic', title: `输入文本${a?.ref ? ` -> ${a.ref}` : ''}`, kind: 'other', rawInput: args }
+    },
+    async execute(args, exec) {
+      const a = args as { text: string; ref?: string; clear?: boolean; submit?: boolean; tabId?: string }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }) : undefined
+      await aiType(manager, tab, {
+        text: a.text,
+        target,
+        clear: a.clear,
+        submit: a.submit,
+        signal: exec.signal,
+      })
+      return {
+        typed: true,
+        length: a.text.length,
+        submitted: Boolean(a.submit),
+      }
+    },
+  }
+
+  const hoverTool: ToolDefinitionLike = {
+    name: 'pilot_browser_hover',
+    description: 'Move the virtual mouse to hover over an element by [ref] or (x, y) coordinates.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ref: { type: 'string' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { hovered: { type: 'boolean' }, x: { type: 'number' }, y: { type: 'number' } },
+        required: ['hovered', 'x', 'y'],
+      },
+      render: (_args, val) => {
+        const v = val as { x: number; y: number }
+        return [{ type: 'text', text: `Hovered at (${v.x}, ${v.y}).` }]
+      },
+    },
+    presentCall: () => ({ card: 'generic', title: '悬停目标元素', kind: 'other' }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as { ref?: string; x?: number; y?: number; tabId?: string }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      const target = await resolveTargetPoint(tab, a)
+      await aiHover(manager, tab, {
+        x: target.x,
+        y: target.y,
+        bbox: target.bbox,
+        label: target.label,
+        signal: exec.signal,
+      })
+      return { hovered: true, x: target.x, y: target.y }
+    },
+  }
+
+  const scrollTool: ToolDefinitionLike = {
+    name: 'pilot_browser_scroll',
+    description: 'Scroll the page up, down, left, or right using the virtual mouse wheel.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        direction: { type: 'string', enum: ['down', 'up', 'left', 'right'], description: 'Scroll direction (default down).' },
+        amount: { type: 'number', description: 'Scroll distance in pixels (default 480).' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scrollX: { type: 'number' },
+          scrollY: { type: 'number' },
+          maxScrollY: { type: 'number' },
+        },
+        required: ['scrollX', 'scrollY', 'maxScrollY'],
+      },
+      render: (_args, val) => {
+        const v = val as { scrollX: number; scrollY: number; maxScrollY: number }
+        return [{ type: 'text', text: `Scrolled to (${v.scrollX}, ${v.scrollY}) / maxY=${v.maxScrollY}.` }]
+      },
+    },
+    presentCall: (args) => {
+      const a = args as { direction?: string }
+      return { card: 'generic', title: `滚动页面 (${a?.direction ?? 'down'})`, kind: 'other' }
+    },
+    async execute(args, exec) {
+      const a = (args ?? {}) as {
+        direction?: 'up' | 'down' | 'left' | 'right'
+        amount?: number
+        x?: number
+        y?: number
+        tabId?: string
+      }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      return aiScroll(manager, tab, {
+        direction: a.direction ?? 'down',
+        amount: a.amount,
+        x: a.x,
+        y: a.y,
+        signal: exec.signal,
+      })
+    },
+  }
+
+  const pressTool: ToolDefinitionLike = {
+    name: 'pilot_browser_press',
+    description: 'Press a keyboard key or shortcut (e.g. Enter, Escape, Tab, ArrowDown, Control+a).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        key: { type: 'string', description: 'Playwright key name, e.g. "Enter", "Escape", "Control+a".' },
+        tabId: { type: 'string' },
+      },
+      required: ['key'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { pressed: { type: 'string' } },
+        required: ['pressed'],
+      },
+      render: (_args, val) => [{ type: 'text', text: `Pressed key ${(val as { pressed: string }).pressed}.` }],
+    },
+    presentCall: (args) => ({ card: 'generic', title: `按键 ${(args as { key?: string })?.key ?? ''}`, kind: 'other' }),
+    async execute(args, exec) {
+      const a = args as { key: string; tabId?: string }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      await aiPress(manager, tab, { key: a.key, signal: exec.signal })
+      return { pressed: a.key }
+    },
+  }
+
+  const tabsTool: ToolDefinitionLike = {
+    name: 'pilot_browser_tabs',
+    description: 'List, create, switch, or close browser tabs in the current session.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'new', 'switch', 'close'] },
+        tabId: { type: 'string', description: 'Target tab ID for new/switch/close.' },
+        url: { type: 'string', description: 'Optional URL to open when action is "new".' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          tabs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                tabId: { type: 'string' },
+                url: { type: 'string' },
+                title: { type: 'string' },
+                active: { type: 'boolean' },
+              },
+              required: ['tabId', 'url', 'title', 'active'],
+            },
+          },
+        },
+        required: ['tabs'],
+      },
+      render: (_args, val) => {
+        const tabs = (val as { tabs: Array<{ tabId: string; title: string; url: string; active: boolean }> }).tabs
+        if (tabs.length === 0) return [{ type: 'text', text: 'No open browser tabs.' }]
+        return [{
+          type: 'text',
+          text: tabs.map((t) => `${t.active ? '*' : '-'} [${t.tabId}] ${t.title} (${t.url || 'about:blank'})`).join('\n'),
+        }]
+      },
+    },
+    presentCall: (args) => ({ card: 'generic', title: `管理标签页 (${(args as { action?: string })?.action ?? ''})`, kind: 'other' }),
+    async execute(args, exec) {
+      const a = args as { action: 'list' | 'new' | 'switch' | 'close'; tabId?: string; url?: string }
+      const sessionId = resolveSessionId(exec)
+      if (a.action === 'new') {
+        const id = a.tabId || `pilot-${Date.now().toString(36)}`
+        const tab = await manager.ensureTab(sessionId, id)
+        manager.setActiveTab(sessionId, id)
+        if (a.url) await manager.navigate(tab, a.url)
+      } else if (a.action === 'switch') {
+        if (!a.tabId) throw new Error('switch 操作必须提供 tabId')
+        const switched = manager.setActiveTab(sessionId, a.tabId)
+        if (!switched) throw new Error(`未找到标签页 "${a.tabId}"`)
+      } else if (a.action === 'close') {
+        const target = a.tabId || manager.getActiveTab(sessionId)?.tabId
+        if (target) await manager.closeTab(sessionId, target)
+      }
+      return { tabs: manager.listTabs(sessionId) }
+    },
+  }
+
+  const waitTool: ToolDefinitionLike = {
+    name: 'pilot_browser_wait',
+    description: 'Wait for a CSS selector, visible text, URL substring, or fixed milliseconds.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        selector: { type: 'string' },
+        text: { type: 'string' },
+        urlContains: { type: 'string' },
+        ms: { type: 'number' },
+        timeoutMs: { type: 'number', description: 'Timeout in ms (default 10000).' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { satisfied: { type: 'boolean' }, url: { type: 'string' } },
+        required: ['satisfied', 'url'],
+      },
+      render: (_args, val) => [{ type: 'text', text: `Wait satisfied. URL: ${(val as { url: string }).url}` }],
+    },
+    presentCall: () => ({ card: 'generic', title: '等待页面条件就绪', kind: 'other' }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as {
+        selector?: string
+        text?: string
+        urlContains?: string
+        ms?: number
+        timeoutMs?: number
+        tabId?: string
+      }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      const timeout = Math.max(200, Math.min(30_000, a.timeoutMs ?? 10_000))
+      manager.setHud(tab, 'observing', '正在等待页面响应…', 'ai')
+      try {
+        if (typeof a.ms === 'number' && a.ms > 0) {
+          await sleepWithSignal(Math.min(15_000, a.ms), exec.signal)
+        }
+        if (a.selector) {
+          await tab.page.waitForSelector(a.selector, { state: 'visible', timeout })
+        }
+        if (a.text) {
+          await tab.page.waitForFunction(
+            (needle) => (document.body?.innerText || '').includes(needle),
+            a.text,
+            { timeout },
+          )
+        }
+        if (a.urlContains) {
+          await tab.page.waitForFunction(
+            (sub) => window.location.href.includes(sub),
+            a.urlContains,
+            { timeout },
+          )
+        }
+        await tab.screencast.captureSnapshotFrame()
+        manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        return { satisfied: true, url: tab.page.url() }
+      } catch (err) {
+        manager.setHud(tab, 'idle', '等待超时', 'ai')
+        throw err
+      }
+    },
+  }
+
+  const evalTool: ToolDefinitionLike = {
+    name: 'pilot_browser_eval',
+    description: 'Evaluate a JavaScript expression in the active browser page context and return its JSON-serializable result.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        expression: { type: 'string', description: 'JS expression or IIFE body returning a serializable value.' },
+        tabId: { type: 'string' },
+      },
+      required: ['expression'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { resultJson: { type: 'string' } },
+        required: ['resultJson'],
+      },
+      render: (_args, val) => [{ type: 'text', text: (val as { resultJson: string }).resultJson }],
+    },
+    presentCall: () => ({ card: 'generic', title: '执行页面脚本检查', kind: 'other' }),
+    async execute(args, exec) {
+      const a = args as { expression: string; tabId?: string }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      const value = await tab.page.evaluate((expr) => {
+        // eslint-disable-next-line no-eval
+        return (0, eval)(expr)
+      }, a.expression)
+      let json = JSON.stringify(value ?? null)
+      if (json.length > 16_000) json = `${json.slice(0, 15_999)}…`
+      return { resultJson: json }
+    },
+  }
+
+  const requestHumanTool: ToolDefinitionLike = {
+    name: 'pilot_browser_request_human',
+    description:
+      'Pause AI browser control and ask the user to take over manually in the sidebar browser (e.g. for login, 2FA, CAPTCHA, or payment confirmation).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        reason: { type: 'string', description: 'Clear explanation of what the user needs to do.' },
+        tabId: { type: 'string' },
+      },
+      required: ['reason'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string' },
+          reason: { type: 'string' },
+          url: { type: 'string' },
+        },
+        required: ['status', 'reason', 'url'],
+      },
+      render: (_args, val) => {
+        const v = val as { reason: string; url: string }
+        return [{ type: 'text', text: `Handed browser control to user (${v.url}): ${v.reason}` }]
+      },
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `请求人工接管：${(args as { reason?: string })?.reason ?? ''}`,
+      kind: 'other',
+    }),
+    async execute(args, exec) {
+      const a = args as { reason: string; tabId?: string }
+      const tab = await manager.ensureActiveTab(resolveSessionId(exec), a.tabId)
+      manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
+      manager.setHud(tab, 'waiting_human', `等待您接管：${a.reason}`, 'human')
+      return {
+        status: 'waiting_human',
+        reason: a.reason,
+        url: tab.page.url(),
+      }
+    },
+  }
+
+  return [
+    openTool,
+    snapshotTool,
+    clickTool,
+    typeTool,
+    hoverTool,
+    scrollTool,
+    pressTool,
+    tabsTool,
+    waitTool,
+    evalTool,
+    requestHumanTool,
+  ]
+}
+
+export function registerPilotBrowserTools(
+  toolsRegistry: ToolRegistryLike,
+  manager: BrowserSessionManager,
+): () => void {
+  const disposers = createPilotBrowserTools(manager).map((def) => toolsRegistry.register(def))
+  return () => {
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
