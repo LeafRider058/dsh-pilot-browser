@@ -13,13 +13,15 @@ import {
   type SyntheticEvent,
   type WheelEvent,
 } from 'react'
-import { INSTALL_BROWSER_PATH, type ViewportMode } from '../../shared/protocol.ts'
+import { INSTALL_BROWSER_PATH, type PickedElementInfo, type ViewportMode } from '../../shared/protocol.ts'
+import { formatPickedElementForChat, formatScreenshotForChat, insertIntoChatComposer } from '../composer-bridge.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
 import { computeFittedStageSize, computeRemoteViewport } from '../viewport-layout.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
 import { StatusHudBar } from './StatusHudBar.tsx'
+import { TabStrip } from './TabStrip.tsx'
 import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
 
 export interface TabInfoLike {
@@ -60,7 +62,23 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const [remoteVpSize, setRemoteVpSize] = useState<{ width: number; height: number }>({ width: 1366, height: 900 })
   const [autoTakeoverToast, setAutoTakeoverToast] = useState<string | null>(null)
   const [promptInput, setPromptInput] = useState('')
+  const [pickMode, setPickMode] = useState(false)
+  const [hoverPick, setHoverPick] = useState<PickedElementInfo | null>(null)
+  const [selectedPick, setSelectedPick] = useState<{ readonly element: PickedElementInfo; readonly screenshotPath?: string } | null>(null)
+  const [pickNote, setPickNote] = useState('')
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pickModeRef = useRef(false)
+  pickModeRef.current = pickMode
+  const lastInspectAtRef = useRef(0)
+
+  const showToast = (msg: string, durationMs = 2600): void => {
+    setAutoTakeoverToast(msg)
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null
+      setAutoTakeoverToast(null)
+    }, durationMs)
+  }
 
   const viewportMode: ViewportMode = viewportModeOverride ?? snap.settings.viewportMode ?? 'desktop'
 
@@ -190,6 +208,32 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           dialog,
         }))
       },
+      onInspectResult: (msg) => {
+        if (!msg.element) {
+          if (!msg.capture) setHoverPick(null)
+          return
+        }
+        if (msg.capture) {
+          setSelectedPick({ element: msg.element, screenshotPath: msg.screenshotPath })
+          setPickNote('')
+          setHoverPick(null)
+          setPickMode(false)
+        } else if (pickModeRef.current) {
+          setHoverPick(msg.element)
+        }
+      },
+      onCaptureResult: (msg) => {
+        const text = formatScreenshotForChat(msg)
+        void insertIntoChatComposer(sessionId, text).then((res) => {
+          showToast(
+            res.method === 'composer'
+              ? '已将当前页面截图插入对话输入框'
+              : res.method === 'clipboard'
+                ? '已将截图引用复制到剪贴板'
+                : '截图已保存至本地',
+          )
+        })
+      },
       onBrowserInstallState: (installState, browser) => {
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
@@ -307,6 +351,18 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   }
 
   useEffect(() => {
+    if (!pickMode) return
+    const onKey = (ev: globalThis.KeyboardEvent): void => {
+      if (ev.key === 'Escape') {
+        setPickMode(false)
+        setHoverPick(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pickMode])
+
+  useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current)
@@ -325,29 +381,35 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const triggerAutoTakeover = (): void => {
     if (!isAiWorking || isPausedOrWaiting) return
     wsRef.current?.takeover()
-    setAutoTakeoverToast('已自动接管 · 完成后点击「交回 AI 继续」')
-    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current)
-    toastTimerRef.current = setTimeout(() => {
-      toastTimerRef.current = null
-      setAutoTakeoverToast(null)
-    }, 2600)
+    showToast('已自动接管 · 完成后点击「交回 AI 继续」')
   }
 
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>): void => {
+    const { x, y } = toRemoteCoords(e)
+    if (pickModeRef.current) {
+      const now = performance.now()
+      if (now - lastInspectAtRef.current < 90) return
+      lastInspectAtRef.current = now
+      wsRef.current?.inspectPoint(x, y, false)
+      return
+    }
     // Prevent passive cursor hover from interfering while AI is actively driving
     if (isAiWorking && !isPausedOrWaiting) return
     const now = performance.now()
     if (now - lastMoveAtRef.current < 16) return
     lastMoveAtRef.current = now
-    const { x, y } = toRemoteCoords(e)
     wsRef.current?.sendMouse('move', x, y, { modifiers: eventModifiers(e) })
   }
 
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>): void => {
     e.preventDefault()
+    const { x, y } = toRemoteCoords(e)
+    if (pickModeRef.current) {
+      wsRef.current?.inspectPoint(x, y, true)
+      return
+    }
     imeRef.current?.focus()
     triggerAutoTakeover()
-    const { x, y } = toRemoteCoords(e)
     wsRef.current?.sendMouse('down', x, y, {
       button: mapMouseButton(e.button),
       clickCount: Math.max(1, e.detail || 1),
@@ -356,6 +418,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   }
 
   const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>): void => {
+    if (pickModeRef.current) return
     const { x, y } = toRemoteCoords(e)
     wsRef.current?.sendMouse('up', x, y, {
       button: mapMouseButton(e.button),
@@ -430,52 +493,13 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   return (
     <div className="dpb-root">
       {tabs.length > 0 && (
-        <div className="dpb-tabstrip" role="tablist" aria-label="会话浏览器标签页">
-          <div className="dpb-tabstrip-list">
-            {tabs.map((t) => {
-              const isActive = t.tabId === activeTabId || t.active
-              return (
-                <div
-                  key={t.tabId}
-                  role="tab"
-                  aria-selected={isActive}
-                  className="dpb-tab-item"
-                  data-active={isActive ? 'true' : 'false'}
-                  title={t.url || t.title}
-                  onClick={() => {
-                    if (!isActive) wsRef.current?.switchTab(t.tabId)
-                  }}
-                >
-                  <span
-                    className="dpb-tab-dot"
-                    data-state={t.aiBusy ? 'ai' : t.loading ? 'loading' : 'idle'}
-                  />
-                  <span className="dpb-tab-title">{t.title || '新标签页'}</span>
-                  <button
-                    type="button"
-                    className="dpb-tab-close"
-                    aria-label={`关闭 ${t.title || '标签页'}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      wsRef.current?.closeTab(t.tabId)
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
-              )
-            })}
-          </div>
-          <button
-            type="button"
-            className="dpb-tab-add"
-            title="新建标签页"
-            aria-label="新建标签页"
-            onClick={() => wsRef.current?.newTab()}
-          >
-            +
-          </button>
-        </div>
+        <TabStrip
+          tabs={tabs}
+          activeTabId={activeTabId}
+          onSwitchTab={(id) => wsRef.current?.switchTab(id)}
+          onCloseTab={(id) => wsRef.current?.closeTab(id)}
+          onNewTab={() => wsRef.current?.newTab()}
+        />
       )}
 
       <div className="dpb-toolbar">
@@ -546,6 +570,39 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         </form>
 
         <div className="dpb-toolbar-actions">
+          <button
+            type="button"
+            className="dpb-btn dpb-picker-btn"
+            data-active={pickMode ? 'true' : 'false'}
+            title={pickMode ? '退出元素拾取 (Esc)' : '拾取页面元素并批注发送到对话'}
+            aria-label="拾取页面元素"
+            disabled={!hasUrl}
+            onClick={() => {
+              setPickMode((v) => !v)
+              setHoverPick(null)
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <circle cx="8" cy="8" r="4.5" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="dpb-btn"
+            title="截取当前页面并发送到对话"
+            aria-label="截图发送到对话"
+            disabled={!hasUrl}
+            onClick={() => wsRef.current?.captureToChat()}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <rect x="2" y="4" width="12" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+              <circle cx="8" cy="8.5" r="2.2" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M6 4l.8-1.5h2.4L10 4" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+            </svg>
+          </button>
+
           <button
             type="button"
             className="dpb-vp-btn"
@@ -643,7 +700,76 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
               getRemoteViewport={() => remoteVpRef.current}
             />
           )}
+
+          {pickMode && hoverPick && (
+            <div
+              className="dpb-picker-box"
+              style={{
+                left: `${(hoverPick.bbox.x / Math.max(1, remoteVpSize.width)) * 100}%`,
+                top: `${(hoverPick.bbox.y / Math.max(1, remoteVpSize.height)) * 100}%`,
+                width: `${(hoverPick.bbox.width / Math.max(1, remoteVpSize.width)) * 100}%`,
+                height: `${(hoverPick.bbox.height / Math.max(1, remoteVpSize.height)) * 100}%`,
+              }}
+            >
+              <span className="dpb-picker-label">
+                {`<${hoverPick.tag}> ${hoverPick.selector}`}
+              </span>
+            </div>
+          )}
         </div>
+
+        {selectedPick && (
+          <div className="dpb-dialog-backdrop" role="dialog" aria-modal="true" aria-label="批注所选元素">
+            <div className="dpb-dialog-card">
+              <div className="dpb-dialog-title">批注元素发送到对话</div>
+              <div className="dpb-dialog-message">
+                <code>{selectedPick.element.selector}</code>
+                {selectedPick.element.text ? ` — ${selectedPick.element.text.slice(0, 80)}` : ''}
+              </div>
+              <input
+                className="dpb-dialog-input"
+                placeholder="输入给 AI 的修改说明或问题（可选）…"
+                value={pickNote}
+                onChange={(e) => {
+                  const val = e.currentTarget.value
+                  setPickNote(val)
+                }}
+              />
+              <div className="dpb-dialog-actions">
+                <button
+                  type="button"
+                  className="dpb-settings-btn"
+                  onClick={() => setSelectedPick(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="dpb-settings-btn dpb-settings-btn-primary"
+                  onClick={() => {
+                    const formatted = formatPickedElementForChat(
+                      selectedPick.element,
+                      pickNote,
+                      selectedPick.screenshotPath,
+                    )
+                    setSelectedPick(null)
+                    void insertIntoChatComposer(sessionId, formatted).then((res) => {
+                      showToast(
+                        res.method === 'composer'
+                          ? '已将元素批注插入对话输入框'
+                          : res.method === 'clipboard'
+                            ? '已将元素批注复制到剪贴板'
+                            : '插入失败，请重试',
+                      )
+                    })
+                  }}
+                >
+                  插入对话
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {!hasUrl && browser && !browser.found && (
           <div className="dpb-overlay-center">

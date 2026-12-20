@@ -2,6 +2,15 @@
 
 All notable changes to `dsh-pilot-browser` will be documented in this file.
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **零 DOM 污染 CDP `AXTree` + Shadow DOM / OOPIF 混合快照**：彻底移除 `data-dpb-ref` 属性注入；支持穿透 open Shadow DOM 与同源/跨域 iframe；引入 `snapshotRev` 严格失效校验与 `[offscreen]` 标记；`click` / `type` / `press` / `select_option` / `drag` 动作自动返回精简 `observed` 变更摘要。
+- **省 Token 正文阅读器（`pilot_browser_read`）**：提取页面正文 Markdown 并支持中英文双语 BM25 `query` 相关性筛选及 `acrossTabs` 跨标签页检索，长页面实测大幅节省上下文 Token。
+- **完整生产力工具面（16 个工具）**：新增 `pilot_browser_read`、`pilot_browser_screenshot`（含可选 `[eN]` SoM 编号标注框）、`pilot_browser_interact`（`select_option`、`drag`、`upload`、`download_list`、`download_url`）、`pilot_browser_batch`（单轮最多 12 步顺序编排，遇弹窗/验证码/接管立即停手）与 `pilot_browser_diagnostics`（控制台错误与 4xx/5xx/fetch/XHR 网络诊断）。
+- **浏览器 → 对话双向协同**：工具栏新增「⌖ 拾取元素 / 批注到对话」（穿透 Shadow DOM 高亮 + 选择器/样式/裁剪截图）与「📷 截图发送到对话」，自动插入 DSH 对话输入框（无挂载输入框时自动回退剪贴板）。
+- **内置 Agent Skill 与渐进式工具解锁**：随包提供 `skills/dsh-pilot-browser/SKILL.md` 并向 `ctx.skills` 注册；设置页新增「按需解锁浏览器工具（渐进式加载）」开关，默认仅常驻 2 个入口工具按需解锁全部 16 个。
+
 ## [0.2.0] - 2026-12-20
 
 ### Security

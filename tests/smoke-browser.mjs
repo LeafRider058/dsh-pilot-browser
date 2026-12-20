@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -142,7 +142,7 @@ try {
   assert.equal(statusRes.status, 200)
   const statusJson = await statusRes.json()
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
-  assert.equal(statusJson.version, '0.2.0', 'expected status version to match package.json via __DPB_VERSION__')
+  assert.equal(statusJson.version, '0.3.0', 'expected status version to match package.json via __DPB_VERSION__')
   console.log(`[smoke] detected browser: ${statusJson.browser.source} (${statusJson.browser.executablePath})`)
 
   // 1b. Check GET & PUT /api/dsh-pilot-browser/settings
@@ -161,6 +161,8 @@ try {
   let lastNav = null
   let lastTabsState = null
   let lastDialog = null
+  let lastInspect = null
+  let lastCapture = null
   const frames = []
 
   ws.on('message', (data, isBinary) => {
@@ -180,6 +182,8 @@ try {
     if (msg.type === 'nav_state') lastNav = msg.navState
     if (msg.type === 'tabs_state') lastTabsState = msg
     if (msg.type === 'dialog_state') lastDialog = msg.dialog
+    if (msg.type === 'inspect_result') lastInspect = msg
+    if (msg.type === 'capture_result') lastCapture = msg
   })
 
   await new Promise((resolve, reject) => {
@@ -277,8 +281,18 @@ try {
   await waitFor(() => lastDialog === null, 10_000, 'dialog cleared')
   await waitFor(() => lastNav?.title === 'Confirmed:true', 10_000, 'confirm accepted title')
 
+  // 9. Verify inspect_point (with cropped screenshot) & capture_to_chat
+  ws.send(JSON.stringify({ type: 'inspect_point', x: 80, y: 60, capture: true }))
+  await waitFor(() => Boolean(lastInspect?.element && lastInspect?.screenshotPath), 10_000, 'inspect_point result')
+  assert.equal(lastInspect.element.selector, '#btn')
+  assert.ok(existsSync(lastInspect.screenshotPath), 'expected cropped picker screenshot on disk')
+
+  ws.send(JSON.stringify({ type: 'capture_to_chat' }))
+  await waitFor(() => Boolean(lastCapture?.screenshotPath), 10_000, 'capture_to_chat result')
+  assert.ok(existsSync(lastCapture.screenshotPath), 'expected capture_to_chat screenshot on disk')
+
   ws.close()
-  console.log('[smoke] ALL CHECKS PASSED: auth, cookies, tabstrip, popup opener, dialogs, screencast, IME, back/forward')
+  console.log('[smoke] ALL CHECKS PASSED: auth, cookies, tabstrip, popup opener, dialogs, picker, capture, screencast, IME, back/forward')
 } finally {
   for (const cleanup of effectCleanups) {
     await cleanup()

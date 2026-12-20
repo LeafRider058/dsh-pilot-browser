@@ -9,6 +9,7 @@ import {
   type ClientMessage,
   type CursorEventPayload,
   type DecodedScreencastFrame,
+  type ElementBBox,
   type HostMessage,
   type KeyEventKind,
   type MouseActionKind,
@@ -34,6 +35,8 @@ export interface WsClientCallbacks {
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
   readonly onTabsState?: (tabs: readonly TabSummary[], activeTabId: string | null) => void
   readonly onDialogState?: (dialog: PendingDialogInfo | null) => void
+  readonly onInspectResult?: (msg: Extract<HostMessage, { type: 'inspect_result' }>) => void
+  readonly onCaptureResult?: (msg: Extract<HostMessage, { type: 'capture_result' }>) => void
   readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
   readonly onSettingsUpdated?: (settings: PilotBrowserSettings) => void
   readonly onHostError: (message: string) => void
@@ -108,6 +111,8 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'action_log') this.cb.onActionLog?.(msg.entries)
           else if (msg.type === 'tabs_state') this.cb.onTabsState?.(msg.tabs, msg.activeTabId)
           else if (msg.type === 'dialog_state') this.cb.onDialogState?.(msg.dialog)
+          else if (msg.type === 'inspect_result') this.cb.onInspectResult?.(msg)
+          else if (msg.type === 'capture_result') this.cb.onCaptureResult?.(msg)
           else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
           else if (msg.type === 'settings_updated') this.cb.onSettingsUpdated?.(msg.settings)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
@@ -267,6 +272,14 @@ export class PilotBrowserWsClient {
 
   respondDialog(dialogId: string, accept: boolean, promptText?: string): void {
     this.send({ type: 'dialog_action', dialogId, accept, ...(promptText !== undefined ? { promptText } : {}) })
+  }
+
+  inspectPoint(x: number, y: number, capture = false): void {
+    this.send({ type: 'inspect_point', x, y, ...(capture ? { capture: true } : {}) })
+  }
+
+  captureToChat(bbox?: ElementBBox): void {
+    this.send({ type: 'capture_to_chat', ...(bbox ? { bbox } : {}) })
   }
 
   dispose(): void {

@@ -3,9 +3,18 @@
 import { raceWithSignal } from './abort-utils.ts'
 import type { AgentStatusTracker } from './agent-status-tracker.ts'
 import type { BrowserSessionManager, ManagedTab } from './browser-session-manager.ts'
-import { capturePageSnapshot, resolveRefTarget } from './dom-snapshot.ts'
+import {
+  capturePageSnapshot,
+  capturePreActionState,
+  computeObservedDelta,
+  formatObservedDelta,
+  resolveRefTarget,
+  type SnapshotRefTarget,
+} from './dom-snapshot.ts'
+import { captureTabScreenshot } from './element-inspector.ts'
 import { detectInterstitialOnPage, type InterstitialDetection } from './interstitial-detect.ts'
-import { aiClick, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
+import { readPageAsMarkdown } from './page-reader.ts'
+import { aiClick, aiDrag, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
 
 async function maybePauseForCaptcha(
   manager: BrowserSessionManager,
@@ -55,16 +64,103 @@ export interface ToolRegistryLike {
 export const PILOT_TOOL_NAMES = [
   'pilot_browser_open',
   'pilot_browser_snapshot',
+  'pilot_browser_read',
   'pilot_browser_click',
   'pilot_browser_type',
   'pilot_browser_hover',
   'pilot_browser_scroll',
   'pilot_browser_press',
+  'pilot_browser_interact',
+  'pilot_browser_batch',
+  'pilot_browser_screenshot',
+  'pilot_browser_diagnostics',
   'pilot_browser_tabs',
   'pilot_browser_wait',
   'pilot_browser_eval',
   'pilot_browser_request_human',
 ] as const
+
+async function selectOptionOnTarget(
+  tab: ManagedTab,
+  target: SnapshotRefTarget,
+  opts: { readonly value?: string; readonly label?: string },
+  signal?: AbortSignal,
+): Promise<{ readonly selectedValue: string; readonly selectedText: string }> {
+  const fnBody = `function(opts) {
+    if (!this || this.tagName?.toLowerCase() !== 'select') {
+      throw new Error('目标元素不是 <select> 下拉框');
+    }
+    const options = Array.from(this.options || []);
+    let idx = -1;
+    if (opts.value !== undefined) idx = options.findIndex((o) => o.value === opts.value);
+    if (idx === -1 && opts.label !== undefined) idx = options.findIndex((o) => (o.textContent || '').trim() === opts.label.trim());
+    if (idx === -1 && opts.label !== undefined) idx = options.findIndex((o) => (o.textContent || '').includes(opts.label));
+    if (idx === -1) throw new Error('未找到匹配的下拉选项');
+    this.selectedIndex = idx;
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return { selectedValue: this.value, selectedText: (options[idx].textContent || '').trim() };
+  }`
+
+  if (target.backendNodeId) {
+    const resolved = await raceWithSignal(
+      tab.cdp.send('DOM.resolveNode', { backendNodeId: target.backendNodeId }) as Promise<{ object?: { objectId?: string } }>,
+      signal,
+    )
+    const objectId = resolved?.object?.objectId
+    if (objectId) {
+      const res = await raceWithSignal(
+        tab.cdp.send('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: fnBody,
+          arguments: [{ value: opts }],
+          returnByValue: true,
+        }) as Promise<{ result?: { value?: { selectedValue: string; selectedText: string } }; exceptionDetails?: { text?: string } }>,
+        signal,
+      )
+      if (res?.exceptionDetails) {
+        throw new Error(res.exceptionDetails.text || '选择下拉选项失败')
+      }
+      if (res?.result?.value) return res.result.value
+    }
+  }
+
+  if (target.selector) {
+    return raceWithSignal(
+      tab.page.evaluate(
+        ({ sel, opt }) => {
+          const findDeep = (root: Document | ShadowRoot): Element | null => {
+            const direct = root.querySelector(sel)
+            if (direct) return direct
+            for (const host of root.querySelectorAll('*')) {
+              if (host.shadowRoot) {
+                const inner = findDeep(host.shadowRoot)
+                if (inner) return inner
+              }
+            }
+            return null
+          }
+          const el = findDeep(document) as HTMLSelectElement | null
+          if (!el || el.tagName.toLowerCase() !== 'select') throw new Error('目标元素不是 <select> 下拉框')
+          const options = Array.from(el.options)
+          let idx = -1
+          if (opt.value !== undefined) idx = options.findIndex((o) => o.value === opt.value)
+          if (idx === -1 && opt.label !== undefined) idx = options.findIndex((o) => (o.textContent || '').trim() === opt.label!.trim())
+          if (idx === -1 && opt.label !== undefined) idx = options.findIndex((o) => (o.textContent || '').includes(opt.label!))
+          if (idx === -1) throw new Error('未找到匹配的下拉选项')
+          el.selectedIndex = idx
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+          return { selectedValue: el.value, selectedText: (options[idx].textContent || '').trim() }
+        },
+        { sel: target.selector, opt: opts },
+      ),
+      signal,
+    )
+  }
+
+  throw new Error('无法定位 <select> 元素')
+}
 
 export function resolveSessionId(exec: ToolRunContextLike | undefined): string {
   const candidates = [
@@ -306,6 +402,7 @@ export function createPilotBrowserTools(
           y: { type: 'number' },
           label: { type: 'string' },
           url: { type: 'string' },
+          observed: { type: 'string' },
           captchaDetected: {
             type: 'object',
             additionalProperties: false,
@@ -324,9 +421,10 @@ export function createPilotBrowserTools(
           y: number
           label?: string
           url: string
+          observed?: string
           captchaDetected?: { kind: string; reason: string }
         }
-        const base = `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}`
+        const base = `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}${v.observed ? ` | Observed: ${v.observed}` : ''}`
         if (v.captchaDetected) {
           return [{
             type: 'text',
@@ -355,6 +453,7 @@ export function createPilotBrowserTools(
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
       const target = await resolveTargetPoint(tab, a, exec.signal)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
       await aiClick(manager, tab, {
         x: target.x,
         y: target.y,
@@ -364,6 +463,7 @@ export function createPilotBrowserTools(
         clickCount: a.clickCount,
         signal: exec.signal,
       })
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
       manager.recordAction(tab, 'click', `点击${target.label ? `「${target.label}」` : ` (${target.x}, ${target.y})`}`)
       const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
       return {
@@ -372,6 +472,7 @@ export function createPilotBrowserTools(
         y: target.y,
         ...(target.label ? { label: target.label } : {}),
         url: tab.page.url(),
+        ...(observed ? { observed } : {}),
         ...(captchaDetected ? { captchaDetected } : {}),
       }
     },
@@ -400,12 +501,13 @@ export function createPilotBrowserTools(
           typed: { type: 'boolean' },
           length: { type: 'number' },
           submitted: { type: 'boolean' },
+          observed: { type: 'string' },
         },
         required: ['typed', 'length', 'submitted'],
       },
       render: (_args, val) => {
-        const v = val as { length: number; submitted: boolean }
-        return [{ type: 'text', text: `Typed ${v.length} character(s)${v.submitted ? ' and pressed Enter' : ''}.` }]
+        const v = val as { length: number; submitted: boolean; observed?: string }
+        return [{ type: 'text', text: `Typed ${v.length} character(s)${v.submitted ? ' and pressed Enter' : ''}.${v.observed ? ` | Observed: ${v.observed}` : ''}` }]
       },
     },
     presentCall: (args) => {
@@ -420,6 +522,7 @@ export function createPilotBrowserTools(
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
       const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
       await aiType(manager, tab, {
         text: a.text,
         target,
@@ -427,11 +530,13 @@ export function createPilotBrowserTools(
         submit: a.submit,
         signal: exec.signal,
       })
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
       manager.recordAction(tab, 'type', `输入文本${target?.label ? `「${target.label}」` : ''}`, a.text.slice(0, 32))
       return {
         typed: true,
         length: a.text.length,
         submitted: Boolean(a.submit),
+        ...(observed ? { observed } : {}),
       }
     },
   }
@@ -484,13 +589,14 @@ export function createPilotBrowserTools(
 
   const scrollTool: ToolDefinitionLike = {
     name: 'pilot_browser_scroll',
-    description: 'Scroll the page up, down, left, or right using the virtual mouse wheel.',
+    description: 'Scroll the page or a specific [ref] container up, down, left, or right using the virtual mouse wheel.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         direction: { type: 'string', enum: ['down', 'up', 'left', 'right'], description: 'Scroll direction (default down).' },
         amount: { type: 'number', description: 'Scroll distance in pixels (default 480).' },
+        ref: { type: 'string', description: 'Optional scrollable container ref.' },
         x: { type: 'number' },
         y: { type: 'number' },
         tabId: { type: 'string' },
@@ -520,6 +626,7 @@ export function createPilotBrowserTools(
       const a = (args ?? {}) as {
         direction?: 'up' | 'down' | 'left' | 'right'
         amount?: number
+        ref?: string
         x?: number
         y?: number
         tabId?: string
@@ -529,11 +636,13 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
       const res = await aiScroll(manager, tab, {
         direction: a.direction ?? 'down',
         amount: a.amount,
         x: a.x,
         y: a.y,
+        target,
         signal: exec.signal,
       })
       manager.recordAction(tab, 'scroll', `向${a.direction === 'up' ? '上' : a.direction === 'left' ? '左' : a.direction === 'right' ? '右' : '下'}滚动`)
@@ -557,10 +666,13 @@ export function createPilotBrowserTools(
       schema: {
         type: 'object',
         additionalProperties: false,
-        properties: { pressed: { type: 'string' } },
+        properties: { pressed: { type: 'string' }, observed: { type: 'string' } },
         required: ['pressed'],
       },
-      render: (_args, val) => [{ type: 'text', text: `Pressed key ${(val as { pressed: string }).pressed}.` }],
+      render: (_args, val) => {
+        const v = val as { pressed: string; observed?: string }
+        return [{ type: 'text', text: `Pressed key ${v.pressed}.${v.observed ? ` | Observed: ${v.observed}` : ''}` }]
+      },
     },
     presentCall: (args) => ({ card: 'generic', title: `按键 ${(args as { key?: string })?.key ?? ''}`, kind: 'other' }),
     async execute(args, exec) {
@@ -570,9 +682,11 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
       await aiPress(manager, tab, { key: a.key, signal: exec.signal })
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
       manager.recordAction(tab, 'press', `按键 ${a.key}`)
-      return { pressed: a.key }
+      return { pressed: a.key, ...(observed ? { observed } : {}) }
     },
   }
 
@@ -815,14 +929,483 @@ export function createPilotBrowserTools(
     },
   }
 
+  const readTool: ToolDefinitionLike = {
+    name: 'pilot_browser_read',
+    description:
+      'Read the main content as clean Markdown. Pass a query to rank only relevant paragraphs via local BM25 (saves 80%+ tokens). Supports acrossTabs search.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: { type: 'string', description: 'Optional question or keywords to filter relevant paragraphs.' },
+        maxChars: { type: 'number', description: 'Max characters to return (400-16000, default 4500).' },
+        acrossTabs: { type: 'boolean', description: 'When true with query, search across all open tabs in this session.' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string' },
+          title: { type: 'string' },
+          markdown: { type: 'string' },
+          savedPercent: { type: 'number' },
+          matchedBlocks: { type: 'number' },
+          totalBlocks: { type: 'number' },
+        },
+        required: ['url', 'title', 'markdown', 'savedPercent'],
+      },
+      render: (_args, val) => {
+        const v = val as { url: string; title: string; markdown: string; savedPercent: number }
+        return [{ type: 'text', text: `# ${v.title || v.url}\nURL: ${v.url} (token-saved ~${v.savedPercent}%)\n\n${v.markdown}` }]
+      },
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `阅读页面正文${(args as { query?: string })?.query ? `（${(args as { query?: string }).query}）` : ''}`,
+      kind: 'other',
+    }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as { query?: string; maxChars?: number; acrossTabs?: boolean; tabId?: string }
+      const sessionId = resolveSessionId(exec)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
+      manager.setHud(tab, 'observing', a.query ? `正在检索「${a.query.slice(0, 18)}」…` : '正在提取页面正文…', 'ai')
+      try {
+        if (a.acrossTabs && a.query?.trim()) {
+          const allTabs = manager.getSessionTabs(sessionId)
+          const sections: string[] = []
+          let totalChars = 0
+          let returnedChars = 0
+          let matchedBlocks = 0
+          let totalBlocks = 0
+          for (const t of allTabs) {
+            const res = await readPageAsMarkdown(t, { query: a.query, maxChars: Math.max(800, Math.floor((a.maxChars ?? 4500) / Math.max(1, allTabs.length))), signal: exec.signal })
+            totalChars += res.totalChars
+            returnedChars += res.returnedChars
+            matchedBlocks += res.matchedBlocks
+            totalBlocks += res.totalBlocks
+            if (res.matchedBlocks > 0 || allTabs.length === 1) {
+              sections.push(`## [Tab ${t.tabId}] ${res.title || res.url}\n${res.markdown}`)
+            }
+          }
+          const markdown = sections.join('\n\n---\n\n') || `未在 ${allTabs.length} 个标签页中找到与「${a.query}」匹配的内容。`
+          const savedPercent = totalChars > 0 ? Math.max(0, Math.round((1 - returnedChars / totalChars) * 100)) : 0
+          manager.recordAction(tab, 'read', `跨标签检索正文 (${allTabs.length} 页)`, a.query)
+          manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+          return { url: tab.page.url(), title: tab.navState.title, markdown, savedPercent, matchedBlocks, totalBlocks }
+        }
+        const res = await readPageAsMarkdown(tab, { query: a.query, maxChars: a.maxChars, signal: exec.signal })
+        manager.recordAction(tab, 'read', `提取页面正文 (省 ${res.savedPercent}%)`, a.query)
+        manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        return {
+          url: res.url,
+          title: res.title,
+          markdown: res.markdown,
+          savedPercent: res.savedPercent,
+          matchedBlocks: res.matchedBlocks,
+          totalBlocks: res.totalBlocks,
+        }
+      } catch (err) {
+        manager.setHud(tab, 'idle', '正文提取失败', 'ai')
+        throw err
+      }
+    },
+  }
+
+  const screenshotTool: ToolDefinitionLike = {
+    name: 'pilot_browser_screenshot',
+    description: 'Capture a screenshot (viewport, fullPage, or element ref crop) to disk. Pass annotate=true to overlay [eN] ref badges.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        fullPage: { type: 'boolean' },
+        ref: { type: 'string', description: 'Optional element ref to crop around.' },
+        annotate: { type: 'boolean', description: 'Overlay [eN] Set-of-Marks boxes during capture.' },
+        format: { type: 'string', enum: ['png', 'jpeg'] },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+          bytes: { type: 'number' },
+          annotated: { type: 'boolean' },
+        },
+        required: ['path', 'width', 'height', 'bytes', 'annotated'],
+      },
+      render: (_args, val) => {
+        const v = val as { path: string; width: number; height: number; bytes: number; annotated: boolean }
+        return [{ type: 'text', text: `Saved screenshot (${v.width}x${v.height}, ${v.bytes}B${v.annotated ? ', annotated' : ''}): ${v.path}` }]
+      },
+    },
+    presentCall: () => ({ card: 'generic', title: '截取页面画面', kind: 'other' }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as { fullPage?: boolean; ref?: string; annotate?: boolean; format?: 'png' | 'jpeg'; tabId?: string }
+      const sessionId = resolveSessionId(exec)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
+      let clip = undefined
+      if (a.ref) {
+        const target = await resolveTargetPoint(tab, { ref: a.ref }, exec.signal)
+        clip = target.bbox
+      }
+      const res = await captureTabScreenshot(tab, {
+        fullPage: a.fullPage,
+        clip,
+        annotate: a.annotate,
+        format: a.format,
+        signal: exec.signal,
+      })
+      manager.recordAction(tab, 'screenshot', `截图保存 (${res.width}x${res.height})`, res.path)
+      return res
+    },
+  }
+
+  const interactTool: ToolDefinitionLike = {
+    name: 'pilot_browser_interact',
+    description: 'Advanced page interactions: select_option (<select>), drag, upload local files, download_list, or download_url with session cookies.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['select_option', 'drag', 'upload', 'download_list', 'download_url'] },
+        ref: { type: 'string' },
+        targetRef: { type: 'string' },
+        value: { type: 'string' },
+        label: { type: 'string' },
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+        files: { type: 'array', items: { type: 'string' } },
+        url: { type: 'string' },
+        filename: { type: 'string' },
+        tabId: { type: 'string' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          summary: { type: 'string' },
+          observed: { type: 'string' },
+          json: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render: (_args, val) => {
+        const v = val as { summary: string; observed?: string; json?: string }
+        return [{ type: 'text', text: `${v.summary}${v.observed ? ` | Observed: ${v.observed}` : ''}${v.json ? `\n${v.json}` : ''}` }]
+      },
+    },
+    presentCall: (args) => ({ card: 'generic', title: `高级交互 (${(args as { action?: string })?.action ?? ''})`, kind: 'other' }),
+    async execute(args, exec) {
+      const a = args as {
+        action: 'select_option' | 'drag' | 'upload' | 'download_list' | 'download_url'
+        ref?: string
+        targetRef?: string
+        value?: string
+        label?: string
+        fromX?: number
+        fromY?: number
+        toX?: number
+        toY?: number
+        files?: string[]
+        url?: string
+        filename?: string
+        tabId?: string
+      }
+      const sessionId = resolveSessionId(exec)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
+
+      if (a.action === 'download_list') {
+        return { ok: true, summary: `${tab.downloads.length} download(s)`, json: JSON.stringify(tab.downloads) }
+      }
+
+      if (a.action === 'download_url') {
+        if (!a.url) throw new Error('download_url 需要提供 url')
+        const rec = await manager.downloadUrlWithSession(tab, a.url, a.filename, exec.signal)
+        return { ok: true, summary: `Downloaded ${rec.filename} (${rec.bytes ?? 0}B) -> ${rec.path}`, json: JSON.stringify(rec) }
+      }
+
+      if (a.action === 'select_option') {
+        if (!a.ref) throw new Error('select_option 需要提供 <select> 元素的 ref')
+        const target = await resolveRefTarget(tab, a.ref, exec.signal)
+        if (!target) throw new Error(`未找到或已过期的引用元素 "${a.ref}"，请重新 snapshot`)
+        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+        const res = await selectOptionOnTarget(tab, target, { value: a.value, label: a.label }, exec.signal)
+        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+        manager.recordAction(tab, 'click', `选择下拉项「${res.selectedText || res.selectedValue}」`)
+        return { ok: true, summary: `Selected "${res.selectedText}" (value=${res.selectedValue})`, ...(observed ? { observed } : {}) }
+      }
+
+      if (a.action === 'drag') {
+        const from = await resolveTargetPoint(tab, { ref: a.ref, x: a.fromX, y: a.fromY }, exec.signal)
+        const to = await resolveTargetPoint(tab, { ref: a.targetRef, x: a.toX, y: a.toY }, exec.signal)
+        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+        await aiDrag(manager, tab, { from, to, signal: exec.signal })
+        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+        manager.recordAction(tab, 'click', '执行拖拽操作')
+        return { ok: true, summary: `Dragged (${from.x},${from.y}) -> (${to.x},${to.y})`, ...(observed ? { observed } : {}) }
+      }
+
+      if (a.action === 'upload') {
+        if (!a.ref) throw new Error('upload 需要提供目标 ref')
+        if (!Array.isArray(a.files) || a.files.length === 0) throw new Error('upload 需要提供非空 files 数组')
+        const target = await resolveRefTarget(tab, a.ref, exec.signal)
+        if (!target) throw new Error(`未找到或已过期的引用元素 "${a.ref}"，请重新 snapshot`)
+        const res = await manager.uploadFilesToTarget(tab, target, a.files, exec.signal)
+        manager.recordAction(tab, 'type', `上传 ${res.uploaded} 个文件`)
+        return { ok: true, summary: `Uploaded ${res.uploaded} file(s)`, json: JSON.stringify(res.files) }
+      }
+
+      throw new Error(`Unsupported interact action: ${a.action}`)
+    },
+  }
+
+  const batchTool: ToolDefinitionLike = {
+    name: 'pilot_browser_batch',
+    description: 'Execute up to 12 sequential browser actions (click, type, press, hover, scroll, select_option, wait) in a single turn. Stops immediately on error, dialog, user takeover, or CAPTCHA.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              action: { type: 'string', enum: ['click', 'type', 'press', 'hover', 'scroll', 'select_option', 'wait'] },
+              ref: { type: 'string' },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              text: { type: 'string' },
+              clear: { type: 'boolean' },
+              submit: { type: 'boolean' },
+              key: { type: 'string' },
+              direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+              amount: { type: 'number' },
+              value: { type: 'string' },
+              label: { type: 'string' },
+              ms: { type: 'number' },
+              selector: { type: 'string' },
+            },
+            required: ['action'],
+          },
+        },
+        tabId: { type: 'string' },
+      },
+      required: ['steps'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          completed: { type: 'number' },
+          total: { type: 'number' },
+          stoppedReason: { type: 'string' },
+          results: { type: 'array', items: { type: 'string' } },
+          observed: { type: 'string' },
+        },
+        required: ['completed', 'total', 'results'],
+      },
+      render: (_args, val) => {
+        const v = val as { completed: number; total: number; stoppedReason?: string; results: string[]; observed?: string }
+        const header = `Batch ${v.completed}/${v.total}${v.stoppedReason ? ` (stopped: ${v.stoppedReason})` : ''}${v.observed ? ` | Observed: ${v.observed}` : ''}`
+        return [{ type: 'text', text: `${header}\n${v.results.map((r, i) => `${i + 1}. ${r}`).join('\n')}` }]
+      },
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `批量执行 ${(args as { steps?: unknown[] })?.steps?.length ?? 0} 步操作`,
+      kind: 'other',
+    }),
+    async execute(args, exec) {
+      const a = args as {
+        steps: Array<{
+          action: 'click' | 'type' | 'press' | 'hover' | 'scroll' | 'select_option' | 'wait'
+          ref?: string
+          x?: number
+          y?: number
+          text?: string
+          clear?: boolean
+          submit?: boolean
+          key?: string
+          direction?: 'up' | 'down' | 'left' | 'right'
+          amount?: number
+          value?: string
+          label?: string
+          ms?: number
+          selector?: string
+        }>
+        tabId?: string
+      }
+      const sessionId = resolveSessionId(exec)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
+
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+      const results: string[] = []
+      let stoppedReason: string | undefined
+
+      for (const step of a.steps.slice(0, 12)) {
+        if (exec.signal?.aborted) {
+          stoppedReason = 'aborted'
+          break
+        }
+        if (tab.pausedByUser) {
+          stoppedReason = 'paused_by_user'
+          break
+        }
+        if (tab.pendingDialog) {
+          stoppedReason = `dialog(${tab.pendingDialog.info.type})`
+          break
+        }
+        try {
+          if (step.action === 'click') {
+            const target = await resolveTargetPoint(tab, step, exec.signal)
+            await aiClick(manager, tab, { x: target.x, y: target.y, bbox: target.bbox, label: target.label, signal: exec.signal })
+            results.push(`clicked ${step.ref ?? `(${target.x},${target.y})`}`)
+          } else if (step.action === 'type') {
+            if (typeof step.text !== 'string') throw new Error('type 缺少 text')
+            const target = step.ref ? await resolveTargetPoint(tab, { ref: step.ref }, exec.signal) : undefined
+            await aiType(manager, tab, { text: step.text, target, clear: step.clear, submit: step.submit, signal: exec.signal })
+            results.push(`typed ${step.text.length} chars${step.ref ? ` -> ${step.ref}` : ''}`)
+          } else if (step.action === 'press') {
+            if (!step.key) throw new Error('press 缺少 key')
+            await aiPress(manager, tab, { key: step.key, signal: exec.signal })
+            results.push(`pressed ${step.key}`)
+          } else if (step.action === 'hover') {
+            const target = await resolveTargetPoint(tab, step, exec.signal)
+            await aiHover(manager, tab, { x: target.x, y: target.y, bbox: target.bbox, label: target.label, signal: exec.signal })
+            results.push(`hovered ${step.ref ?? `(${target.x},${target.y})`}`)
+          } else if (step.action === 'scroll') {
+            const target = step.ref ? await resolveTargetPoint(tab, { ref: step.ref }, exec.signal) : undefined
+            await aiScroll(manager, tab, { direction: step.direction ?? 'down', amount: step.amount, x: step.x, y: step.y, target, signal: exec.signal })
+            results.push(`scrolled ${step.direction ?? 'down'}`)
+          } else if (step.action === 'select_option') {
+            if (!step.ref) throw new Error('select_option 缺少 ref')
+            const resolved = await resolveRefTarget(tab, step.ref, exec.signal)
+            if (!resolved) throw new Error(`未找到或已过期的引用元素 "${step.ref}"`)
+            const sres = await selectOptionOnTarget(tab, resolved, { value: step.value, label: step.label }, exec.signal)
+            results.push(`selected ${sres.selectedValue}`)
+          } else if (step.action === 'wait') {
+            if (step.ms && step.ms > 0) await sleepWithSignal(Math.min(10_000, step.ms), exec.signal)
+            if (step.selector) await raceWithSignal(tab.page.waitForSelector(step.selector, { state: 'visible', timeout: 8000 }), exec.signal)
+            results.push('waited')
+          }
+          const captcha = await maybePauseForCaptcha(manager, tab, exec.signal)
+          if (captcha) {
+            stoppedReason = `captcha(${captcha.kind})`
+            break
+          }
+        } catch (err) {
+          stoppedReason = err instanceof Error ? err.message : String(err)
+          break
+        }
+      }
+
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+      manager.recordAction(tab, 'batch', `批量执行 ${results.length}/${a.steps.length} 步`, stoppedReason)
+      return {
+        completed: results.length,
+        total: a.steps.length,
+        ...(stoppedReason ? { stoppedReason } : {}),
+        results,
+        ...(observed ? { observed } : {}),
+      }
+    },
+  }
+
+  const diagnosticsTool: ToolDefinitionLike = {
+    name: 'pilot_browser_diagnostics',
+    description: 'Inspect recent console logs/errors and failed or 4xx/5xx network requests (plus fetch/XHR) for the active browser tab.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        onlyErrors: { type: 'boolean', description: 'When true, only return console errors/pageerrors and failed/4xx+ network requests.' },
+        limit: { type: 'number', description: 'Max entries per category (1-100, default 40).' },
+        clear: { type: 'boolean', description: 'Clear buffers after reading.' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          consoleCount: { type: 'number' },
+          networkCount: { type: 'number' },
+          report: { type: 'string' },
+        },
+        required: ['consoleCount', 'networkCount', 'report'],
+      },
+      render: (_args, val) => [{ type: 'text', text: (val as { report: string }).report }],
+    },
+    presentCall: () => ({ card: 'generic', title: '检查控制台与网络诊断', kind: 'other' }),
+    async execute(args, exec) {
+      const a = (args ?? {}) as { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string }
+      const sessionId = resolveSessionId(exec)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      const snap = tab.diagnostics.getSnapshot({ onlyErrors: a.onlyErrors, limit: a.limit, clear: a.clear })
+      const lines: string[] = [
+        `Console (${snap.consoleEntries.length}):`,
+        ...(snap.consoleEntries.length > 0
+          ? snap.consoleEntries.map((c) => `- [${c.level}] ${c.text}`)
+          : ['- (none)']),
+        '',
+        `Network (${snap.networkEntries.length}):`,
+        ...(snap.networkEntries.length > 0
+          ? snap.networkEntries.map((n) => `- ${n.method} ${n.url} -> ${n.error ? `ERROR(${n.error})` : n.status}`)
+          : ['- (none)']),
+      ]
+      return {
+        consoleCount: snap.consoleEntries.length,
+        networkCount: snap.networkEntries.length,
+        report: lines.join('\n'),
+      }
+    },
+  }
+
   return [
     openTool,
     snapshotTool,
+    readTool,
     clickTool,
     typeTool,
     hoverTool,
     scrollTool,
     pressTool,
+    interactTool,
+    batchTool,
+    screenshotTool,
+    diagnosticsTool,
     tabsTool,
     waitTool,
     evalTool,
@@ -834,15 +1417,69 @@ export function registerPilotBrowserTools(
   toolsRegistry: ToolRegistryLike,
   manager: BrowserSessionManager,
   tracker?: AgentStatusTracker,
+  options?: { readonly progressive?: boolean },
 ): () => void {
-  const disposers = createPilotBrowserTools(manager, tracker).map((def) => toolsRegistry.register(def))
+  const allTools = createPilotBrowserTools(manager, tracker)
+  const disposers: Array<() => void> = []
+
+  if (!options?.progressive) {
+    for (const def of allTools) disposers.push(toolsRegistry.register(def))
+    return () => {
+      for (const dispose of disposers.reverse()) {
+        try { dispose() } catch { /* ignore */ }
+      }
+    }
+  }
+
+  // Progressive disclosure: keep only pilot_browser_activate + pilot_browser_open resident
+  let unlocked = false
+  const unlockAll = (): number => {
+    if (unlocked) return allTools.length
+    unlocked = true
+    for (const def of allTools) {
+      if (def.name === 'pilot_browser_open') continue
+      disposers.push(toolsRegistry.register(def))
+    }
+    return allTools.length
+  }
+
+  const openBase = allTools.find((d) => d.name === 'pilot_browser_open')!
+  const wrappedOpen: ToolDefinitionLike = {
+    ...openBase,
+    async execute(args, exec) {
+      unlockAll()
+      return openBase.execute(args, exec)
+    },
+  }
+
+  const activateTool: ToolDefinitionLike = {
+    name: 'pilot_browser_activate',
+    description: 'Unlock all 16 Pilot Browser tools (snapshot, read, click, type, batch, screenshot, diagnostics, etc.) for this session.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { unlocked: { type: 'number' }, tools: { type: 'array', items: { type: 'string' } } },
+        required: ['unlocked', 'tools'],
+      },
+      render: (_args, val) => {
+        const v = val as { unlocked: number; tools: string[] }
+        return [{ type: 'text', text: `Unlocked ${v.unlocked} Pilot Browser tools: ${v.tools.join(', ')}` }]
+      },
+    },
+    async execute() {
+      const count = unlockAll()
+      return { unlocked: count, tools: [...PILOT_TOOL_NAMES] }
+    },
+  }
+
+  disposers.push(toolsRegistry.register(activateTool))
+  disposers.push(toolsRegistry.register(wrappedOpen))
+
   return () => {
     for (const dispose of disposers.reverse()) {
-      try {
-        dispose()
-      } catch {
-        // ignore
-      }
+      try { dispose() } catch { /* ignore */ }
     }
   }
 }

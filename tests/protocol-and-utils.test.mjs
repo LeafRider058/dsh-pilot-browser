@@ -13,7 +13,11 @@ import {
 import { normalizeAddressInput, extractHostLabel, unwrapRedirectUrl, isRedirectTrampolineUrl } from '../src/host/url-utils.ts'
 import { computeFittedStageSize, computeRemoteViewport } from '../src/client/viewport-layout.ts'
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
-import { PILOT_TOOL_NAMES, resolveSessionId } from '../src/host/pilot-tools.ts'
+import { PILOT_TOOL_NAMES, registerPilotBrowserTools, resolveSessionId } from '../src/host/pilot-tools.ts'
+import { rankParagraphsByQuery } from '../src/host/page-reader.ts'
+import { loadPilotBrowserSkill, parseSkillFile } from '../src/host/skill-loader.ts'
+import { formatPickedElementForChat, formatScreenshotForChat } from '../src/client/composer-bridge.ts'
+import { filterTabsByQuery } from '../src/client/tab-filter.ts'
 import { dispatchKeyEvent } from '../src/host/input-bridge.ts'
 import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
@@ -169,7 +173,7 @@ test('built lib/client.js loads via __ModuleLoader__ and registers DSH sidebar s
   assert.equal(registeredTabs.length, 0)
 })
 
-test('host apply registers all 11 pilot_browser_* tools and disposes cleanly', async () => {
+test('host apply registers all 16 pilot_browser_* tools and disposes cleanly', async () => {
   const registeredTools = new Map()
   const cleanups = []
 
@@ -198,7 +202,7 @@ test('host apply registers all 11 pilot_browser_* tools and disposes cleanly', a
   }
 
   applyHost(mockHostCtx)
-  assert.equal(registeredTools.size, 11)
+  assert.equal(registeredTools.size, 16)
   for (const toolName of PILOT_TOOL_NAMES) {
     const def = registeredTools.get(toolName)
     assert.ok(def, `missing tool ${toolName}`)
@@ -211,6 +215,108 @@ test('host apply registers all 11 pilot_browser_* tools and disposes cleanly', a
     await cleanup()
   }
   assert.equal(registeredTools.size, 0)
+})
+
+test('registerPilotBrowserTools progressive mode registers 2 entry tools and unlocks all 16 on activate', async () => {
+  const registry = new Map()
+  const dispose = registerPilotBrowserTools(
+    {
+      register(def) {
+        registry.set(def.name, def)
+        return () => registry.delete(def.name)
+      },
+    },
+    {},
+    undefined,
+    { progressive: true },
+  )
+  assert.equal(registry.size, 2)
+  assert.ok(registry.has('pilot_browser_activate'))
+  assert.ok(registry.has('pilot_browser_open'))
+
+  const res = await registry.get('pilot_browser_activate').execute({}, {})
+  assert.equal(res.unlocked, 16)
+  assert.equal(registry.size, 17)
+  dispose()
+  assert.equal(registry.size, 0)
+})
+
+test('rankParagraphsByQuery ranks EN + CJK blocks via BM25 and saves tokens', () => {
+  const blocks = [
+    { kind: 'heading', text: '# 产品文档', heading: '产品文档' },
+    { kind: 'paragraph', text: '这是一个很长的无关背景介绍段落，主要讨论历史沿革与团队文化。'.repeat(6), heading: '背景' },
+    { kind: 'paragraph', text: '用户可以在设置页切换共享持久化 Profile 或按域名清除 Cookie 登录态。', heading: '登录态管理' },
+    { kind: 'paragraph', text: 'Authentication uses OAuth 2.0 PKCE flow with rotating refresh tokens.', heading: 'Security' },
+    { kind: 'paragraph', text: 'Another long unrelated paragraph about release notes and styling tokens. '.repeat(8), heading: 'Notes' },
+  ]
+  const zhRes = rankParagraphsByQuery(blocks, '清除 Cookie 登录态', 400)
+  assert.ok(zhRes.matchedBlocks >= 1)
+  assert.match(zhRes.markdown, /按域名清除 Cookie/)
+  assert.ok(zhRes.savedPercent > 40, `expected >40% saved, got ${zhRes.savedPercent}%`)
+
+  const enRes = rankParagraphsByQuery(blocks, 'OAuth PKCE tokens', 400)
+  assert.match(enRes.markdown, /PKCE/)
+
+  const missRes = rankParagraphsByQuery(blocks, 'zzzzNonExistentTerm', 400)
+  assert.equal(missRes.matchedBlocks, 0)
+  assert.match(missRes.markdown, /未在正文中找到/)
+})
+
+test('parseSkillFile and loadPilotBrowserSkill load bundled SKILL.md cleanly', () => {
+  const parsed = parseSkillFile('---\nname: demo\ndescription: Demo skill\nwhenToUse: Always\n---\n# Body\nHello')
+  assert.equal(parsed.name, 'demo')
+  assert.equal(parsed.whenToUse, 'Always')
+  assert.match(parsed.content, /Hello/)
+
+  const skill = loadPilotBrowserSkill()
+  assert.equal(skill.name, 'dsh-pilot-browser')
+  assert.equal(skill.source, 'custom')
+  assert.ok(skill.content.includes('pilot_browser_read'))
+})
+
+test('composer-bridge formats picked element and screenshot citations clearly', () => {
+  const elText = formatPickedElementForChat(
+    {
+      selector: '#submit-btn',
+      tag: 'button',
+      role: 'button',
+      text: 'Submit',
+      htmlSnippet: '<button id="submit-btn">Submit</button>',
+      styles: { fontSize: '14px', color: 'rgb(255,255,255)', backgroundColor: 'blue', display: 'block' },
+      bbox: { x: 10, y: 20, width: 100, height: 40 },
+      url: 'https://example.com',
+      title: 'Example',
+    },
+    '改成圆角按钮',
+    '/tmp/shot.png',
+  )
+  assert.match(elText, /\[PILOT-BROWSER ELEMENT\]/)
+  assert.match(elText, /#submit-btn/)
+  assert.match(elText, /改成圆角按钮/)
+  assert.match(elText, /\/tmp\/shot\.png/)
+
+  const shotText = formatScreenshotForChat({
+    screenshotPath: '/tmp/page.png',
+    url: 'https://example.com',
+    title: 'Example',
+    width: 1280,
+    height: 720,
+  })
+  assert.match(shotText, /\[PILOT-BROWSER SCREENSHOT\]/)
+  assert.match(shotText, /1280x720/)
+})
+
+test('filterTabsByQuery matches tab title and url case-insensitively', () => {
+  const sample = [
+    { tabId: 't1', title: 'GitHub', url: 'https://github.com/deepseek-ai', loading: false, active: true, aiBusy: false },
+    { tabId: 't2', title: '必应搜索', url: 'https://www.bing.com/search?q=dsh', loading: false, active: false, aiBusy: false },
+    { tabId: 't3', title: 'Docs', url: 'https://docs.example.org/guide', loading: false, active: false, aiBusy: false },
+  ]
+  assert.equal(filterTabsByQuery(sample, '').length, 3)
+  assert.deepEqual(filterTabsByQuery(sample, 'GITHUB').map((t) => t.tabId), ['t1'])
+  assert.deepEqual(filterTabsByQuery(sample, '必应').map((t) => t.tabId), ['t2'])
+  assert.deepEqual(filterTabsByQuery(sample, 'example.org').map((t) => t.tabId), ['t3'])
+  assert.equal(filterTabsByQuery(sample, 'no-such-tab').length, 0)
 })
 
 test('AgentStatusTracker translates agent lifecycle & thinking stream into HUD states', () => {
@@ -451,6 +557,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(store.get().homepage, 'https://www.bing.com')
     assert.equal(store.get().viewportMode, 'desktop')
     assert.equal(store.get().profileMode, 'shared')
+    assert.equal(store.get().progressiveTools, false)
     const updated = store.update({
       homepage: 'github.com',
       searchEngine: 'google',
@@ -458,6 +565,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
       profileMode: 'session',
       screencastQuality: 120,
       showVirtualCursor: false,
+      progressiveTools: true,
     })
     assert.equal(updated.homepage, 'https://github.com/')
     assert.equal(updated.searchEngine, 'google')
@@ -465,18 +573,21 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(updated.profileMode, 'session')
     assert.equal(updated.screencastQuality, 95)
     assert.equal(updated.showVirtualCursor, false)
+    assert.equal(updated.progressiveTools, true)
 
     const reloaded = new SettingsStore(file)
     assert.equal(reloaded.get().homepage, 'https://github.com/')
     assert.equal(reloaded.get().viewportMode, 'responsive')
     assert.equal(reloaded.get().profileMode, 'session')
     assert.equal(reloaded.get().screencastQuality, 95)
+    assert.equal(reloaded.get().progressiveTools, true)
 
     const reset = reloaded.reset()
     assert.equal(reset.homepage, 'https://www.bing.com/')
     assert.equal(reset.viewportMode, 'desktop')
     assert.equal(reset.profileMode, 'shared')
     assert.equal(reset.showVirtualCursor, true)
+    assert.equal(reset.progressiveTools, false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -633,6 +744,7 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
   assert.equal(settingsState.showVirtualCursor, false)
   assert.equal(settingsState.showStatusHud, false)
   assert.equal(settingsState.autoRevealSidebar, false)
+  assert.equal(settingsState.progressiveTools, false)
 })
 
 test('abortReasonOf & raceWithSignal preserve DSH plain AgentCancelCause object verbatim', async () => {

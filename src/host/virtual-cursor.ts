@@ -196,23 +196,25 @@ export async function aiScroll(
     readonly amount?: number
     readonly x?: number
     readonly y?: number
+    readonly target?: { readonly x: number; readonly y: number; readonly bbox?: ElementBBox; readonly label?: string }
     readonly signal?: AbortSignal
   },
 ): Promise<{ readonly scrollX: number; readonly scrollY: number; readonly maxScrollY: number }> {
   const amount = Math.max(40, Math.min(3000, Math.round(opts.amount ?? 480)))
-  const x = opts.x ?? Math.round(tab.viewport.width / 2)
-  const y = opts.y ?? Math.round(tab.viewport.height / 2)
+  const x = opts.target?.x ?? opts.x ?? Math.round(tab.viewport.width / 2)
+  const y = opts.target?.y ?? opts.y ?? Math.round(tab.viewport.height / 2)
 
   const deltaX = opts.direction === 'left' ? -amount : opts.direction === 'right' ? amount : 0
   const deltaY = opts.direction === 'up' ? -amount : opts.direction === 'down' ? amount : 0
   const dirLabel =
     opts.direction === 'up' ? '向上' : opts.direction === 'down' ? '向下' : opts.direction === 'left' ? '向左' : '向右'
 
-  manager.setHud(tab, 'acting', `正在${dirLabel}滚动页面…`, 'ai')
+  manager.setHud(tab, 'acting', `正在${dirLabel}滚动${opts.target?.label ? `「${opts.target.label}」` : '页面'}…`, 'ai')
   manager.emitCursor(tab, {
     action: 'scroll',
     x,
     y,
+    ...(opts.target?.bbox ? { bbox: opts.target.bbox } : {}),
     deltaY,
     label: `${dirLabel}滚动`,
     durationMs: 120,
@@ -256,6 +258,62 @@ export async function aiPress(
   })
   await raceWithSignal(tab.page.keyboard.press(opts.key), opts.signal)
   await sleepWithSignal(100, opts.signal)
+  await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
+  manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+}
+
+export async function aiDrag(
+  manager: BrowserSessionManager,
+  tab: ManagedTab,
+  opts: {
+    readonly from: { readonly x: number; readonly y: number; readonly bbox?: ElementBBox; readonly label?: string }
+    readonly to: { readonly x: number; readonly y: number; readonly bbox?: ElementBBox; readonly label?: string }
+    readonly signal?: AbortSignal
+  },
+): Promise<void> {
+  manager.setHud(tab, 'acting', `正在拖拽${opts.from.label ? `「${opts.from.label}」` : ''}…`, 'ai')
+  manager.emitCursor(tab, {
+    action: 'move',
+    x: opts.from.x,
+    y: opts.from.y,
+    bbox: opts.from.bbox,
+    label: opts.from.label || '拖拽起点',
+    durationMs: 180,
+  })
+  await sleepWithSignal(180, opts.signal)
+  await raceWithSignal(
+    dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.from.x, y: opts.from.y }, tab.viewport),
+    opts.signal,
+  )
+  await raceWithSignal(
+    dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'down', x: opts.from.x, y: opts.from.y, button: 'left', clickCount: 1 }, tab.viewport),
+    opts.signal,
+  )
+  const steps = 6
+  for (let i = 1; i <= steps; i += 1) {
+    throwIfAborted(opts.signal)
+    const t = i / steps
+    const cx = Math.round(opts.from.x + (opts.to.x - opts.from.x) * t)
+    const cy = Math.round(opts.from.y + (opts.to.y - opts.from.y) * t)
+    await raceWithSignal(
+      dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: cx, y: cy, button: 'left' }, tab.viewport),
+      opts.signal,
+    )
+    await sleepWithSignal(30, opts.signal)
+  }
+  manager.emitCursor(tab, {
+    action: 'move',
+    x: opts.to.x,
+    y: opts.to.y,
+    bbox: opts.to.bbox,
+    label: opts.to.label || '拖拽终点',
+    durationMs: 120,
+  })
+  await raceWithSignal(
+    dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'up', x: opts.to.x, y: opts.to.y, button: 'left', clickCount: 1 }, tab.viewport),
+    opts.signal,
+  )
+  await sleepWithSignal(120, opts.signal)
   await raceWithSignal(tab.screencast.captureSnapshotFrame(), opts.signal)
   manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
 }

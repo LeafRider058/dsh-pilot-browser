@@ -1,7 +1,7 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
 import {
   DEFAULT_PILOT_SETTINGS,
@@ -20,9 +20,10 @@ import {
 } from '../shared/protocol.ts'
 import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
+import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
-import { defaultProfileRootDir, sanitizeProfileSegment, type SettingsStore } from './settings-store.ts'
+import { defaultDownloadsDir, defaultProfileRootDir, sanitizeProfileSegment, type SettingsStore } from './settings-store.ts'
 import {
   extractHostLabel,
   isLoopbackHttpUrl,
@@ -45,6 +46,17 @@ export interface PendingDialogEntry {
   readonly resolve: (accept: boolean, promptText?: string) => Promise<void>
 }
 
+export interface DownloadRecord {
+  readonly id: string
+  readonly filename: string
+  readonly path: string
+  readonly url: string
+  readonly status: 'completed' | 'failed'
+  readonly bytes?: number
+  readonly error?: string
+  readonly ts: number
+}
+
 export interface ManagedTab {
   readonly key: string
   readonly sessionId: string
@@ -54,10 +66,13 @@ export interface ManagedTab {
   readonly page: Page
   readonly cdp: CDPSession
   readonly screencast: ScreencastController
+  readonly diagnostics: TabDiagnosticsCollector
+  readonly downloads: DownloadRecord[]
   readonly refMap: Map<string, SnapshotRefTarget>
   readonly resumeWaiters: Set<() => void>
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
+  snapshotRev: number
   pausedByUser: boolean
   pendingDialog: PendingDialogEntry | null
   cursorPos: { x: number; y: number }
@@ -565,6 +580,8 @@ export class BrowserSessionManager {
 
     const initialRawUrl = page.url()
     const initialUrl = initialRawUrl && initialRawUrl !== 'about:blank' ? initialRawUrl : ''
+    const diagnostics = new TabDiagnosticsCollector()
+    const disposeDiagnostics = diagnostics.attach(page)
 
     managed = {
       key,
@@ -575,10 +592,13 @@ export class BrowserSessionManager {
       page,
       cdp,
       screencast,
+      diagnostics,
+      downloads: [],
       refMap: new Map(),
       resumeWaiters: new Set(),
       actionLog: [],
       listeners: new Set(),
+      snapshotRev: 0,
       pausedByUser: false,
       pendingDialog: null,
       cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
@@ -636,9 +656,45 @@ export class BrowserSessionManager {
 
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) {
+        managed.snapshotRev += 1
         void syncNavState()
         void screencast.captureSnapshotFrame()
       }
+    })
+    page.on('download', (download) => {
+      void (async () => {
+        const dir = defaultDownloadsDir()
+        mkdirSync(dir, { recursive: true })
+        const suggested = basename(download.suggestedFilename() || 'download').replace(/[^\w.\-\u4e00-\u9fff]/g, '_')
+        const outPath = join(dir, `${Date.now()}-${suggested}`)
+        const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        try {
+          await download.saveAs(outPath)
+          const bytes = existsSync(outPath) ? statSync(outPath).size : 0
+          managed.downloads.push({
+            id,
+            filename: suggested,
+            path: outPath,
+            url: download.url(),
+            status: 'completed',
+            bytes,
+            ts: Date.now(),
+          })
+          this.recordAction(managed, 'system', `已下载 ${suggested}`, outPath)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          managed.downloads.push({
+            id,
+            filename: suggested,
+            path: outPath,
+            url: download.url(),
+            status: 'failed',
+            error: msg,
+            ts: Date.now(),
+          })
+          this.recordAction(managed, 'system', `下载失败 ${suggested}`, msg)
+        }
+      })()
     })
     page.on('domcontentloaded', () => {
       void syncNavState(false)
@@ -735,6 +791,7 @@ export class BrowserSessionManager {
         void entry.resolve(false).catch(() => undefined)
       }
       this.tabs.delete(key)
+      disposeDiagnostics()
       void screencast.dispose()
       if (this.activeTabBySession.get(sessionId) === tabId) {
         const fallback =
@@ -1255,6 +1312,86 @@ export class BrowserSessionManager {
     } catch {
       // ignore if page closed
     }
+  }
+
+  async uploadFilesToTarget(
+    tab: ManagedTab,
+    target: SnapshotRefTarget,
+    filePaths: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly uploaded: number; readonly files: readonly string[] }> {
+    const validFiles: string[] = []
+    for (const raw of filePaths) {
+      const f = raw.trim()
+      if (!f || !existsSync(f)) {
+        throw new Error(`找不到要上传的文件：${f}`)
+      }
+      if (!statSync(f).isFile()) {
+        throw new Error(`上传路径不是文件：${f}`)
+      }
+      validFiles.push(f)
+    }
+    if (validFiles.length === 0) {
+      throw new Error('请至少提供一个有效的本地文件路径')
+    }
+
+    if (target.backendNodeId) {
+      try {
+        await raceWithSignal(
+          tab.cdp.send('DOM.setFileInputFiles', {
+            backendNodeId: target.backendNodeId,
+            files: validFiles,
+          }),
+          signal,
+        )
+        return { uploaded: validFiles.length, files: validFiles }
+      } catch {
+        // Fallback to filechooser below
+      }
+    }
+
+    const chooserPromise = tab.page.waitForEvent('filechooser', { timeout: 8_000 })
+    await raceWithSignal(tab.page.mouse.click(target.cx, target.cy), signal)
+    const chooser = await raceWithSignal(chooserPromise, signal)
+    await raceWithSignal(chooser.setFiles(validFiles), signal)
+    return { uploaded: validFiles.length, files: validFiles }
+  }
+
+  async downloadUrlWithSession(
+    tab: ManagedTab,
+    url: string,
+    filename?: string,
+    signal?: AbortSignal,
+  ): Promise<DownloadRecord> {
+    const dir = defaultDownloadsDir()
+    mkdirSync(dir, { recursive: true })
+    const res = await raceWithSignal(tab.context.request.get(url, { timeout: 30_000 }), signal)
+    if (!res.ok()) {
+      throw new Error(`下载失败：HTTP ${res.status()}`)
+    }
+    const buf = await raceWithSignal(res.body(), signal)
+    let fallbackName = 'download'
+    try {
+      const u = new URL(url)
+      fallbackName = basename(u.pathname) || 'download'
+    } catch {
+      // ignore
+    }
+    const safeName = basename(filename?.trim() || fallbackName).replace(/[^\w.\-\u4e00-\u9fff]/g, '_')
+    const outPath = join(dir, `${Date.now()}-${safeName}`)
+    writeFileSync(outPath, buf)
+    const record: DownloadRecord = {
+      id: `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      filename: safeName,
+      path: outPath,
+      url,
+      status: 'completed',
+      bytes: buf.byteLength,
+      ts: Date.now(),
+    }
+    tab.downloads.push(record)
+    this.recordAction(tab, 'system', `已下载 ${safeName}`, outPath)
+    return record
   }
 
   async closeTab(sessionId: string, tabId: string): Promise<void> {

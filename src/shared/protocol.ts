@@ -23,6 +23,7 @@ export interface PilotBrowserSettings {
   readonly showVirtualCursor: boolean
   readonly showStatusHud: boolean
   readonly autoRevealSidebar: boolean
+  readonly progressiveTools: boolean
 }
 
 export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
@@ -36,6 +37,7 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   showVirtualCursor: true,
   showStatusHud: true,
   autoRevealSidebar: true,
+  progressiveTools: false,
 }
 
 export interface CookieDomainSummary {
@@ -116,6 +118,10 @@ export type ActionLogKind =
   | 'tabs'
   | 'wait'
   | 'dialog'
+  | 'read'
+  | 'screenshot'
+  | 'batch'
+  | 'pick'
   | 'human'
   | 'system'
 
@@ -132,6 +138,18 @@ export interface ElementBBox {
   readonly y: number
   readonly width: number
   readonly height: number
+}
+
+export interface PickedElementInfo {
+  readonly selector: string
+  readonly tag: string
+  readonly role: string
+  readonly text: string
+  readonly htmlSnippet: string
+  readonly styles: Readonly<Record<string, string>>
+  readonly bbox: ElementBBox
+  readonly url: string
+  readonly title: string
 }
 
 export type CursorActionKind = 'move' | 'click' | 'hover' | 'type' | 'scroll' | 'hide'
@@ -200,6 +218,8 @@ export type ClientMessage =
   | { readonly type: 'switch_tab'; readonly tabId: string }
   | { readonly type: 'close_tab'; readonly tabId?: string }
   | { readonly type: 'dialog_action'; readonly dialogId: string; readonly accept: boolean; readonly promptText?: string }
+  | { readonly type: 'inspect_point'; readonly x: number; readonly y: number; readonly capture?: boolean }
+  | { readonly type: 'capture_to_chat'; readonly bbox?: ElementBBox }
 
 export type HostMessage =
   | {
@@ -222,6 +242,20 @@ export type HostMessage =
   | { readonly type: 'action_log'; readonly entries: readonly ActionLogEntry[] }
   | { readonly type: 'tabs_state'; readonly tabs: readonly TabSummary[]; readonly activeTabId: string | null }
   | { readonly type: 'dialog_state'; readonly dialog: PendingDialogInfo | null }
+  | {
+      readonly type: 'inspect_result'
+      readonly element: PickedElementInfo | null
+      readonly capture?: boolean
+      readonly screenshotPath?: string
+    }
+  | {
+      readonly type: 'capture_result'
+      readonly screenshotPath: string
+      readonly url: string
+      readonly title: string
+      readonly width: number
+      readonly height: number
+    }
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }

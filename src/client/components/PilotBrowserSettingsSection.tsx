@@ -360,6 +360,17 @@ export function PilotBrowserSettingsSection(): ReactNode {
             }}
           />
         </label>
+        <label className="dpb-settings-toggle">
+          <span>按需解锁浏览器工具（未用浏览器时节省上下文 Token）</span>
+          <input
+            type="checkbox"
+            checked={settings.progressiveTools}
+            onChange={(e) => {
+              const progressiveTools = e.currentTarget.checked
+              setSettings((s) => ({ ...s, progressiveTools }))
+            }}
+          />
+        </label>
       </div>
 
       <div className="dpb-settings-card">

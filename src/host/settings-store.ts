@@ -25,6 +25,16 @@ export function defaultProfileRootDir(): string {
   return join(dshHome, 'pilot-browser', 'profiles')
 }
 
+export function defaultScreenshotsDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'screenshots')
+}
+
+export function defaultDownloadsDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'downloads')
+}
+
 export function sanitizeProfileSegment(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64)
   return cleaned.length > 0 ? cleaned : 'default'
@@ -84,6 +94,8 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       typeof obj.showStatusHud === 'boolean' ? obj.showStatusHud : base.showStatusHud,
     autoRevealSidebar:
       typeof obj.autoRevealSidebar === 'boolean' ? obj.autoRevealSidebar : base.autoRevealSidebar,
+    progressiveTools:
+      typeof obj.progressiveTools === 'boolean' ? obj.progressiveTools : base.progressiveTools,
   }
 }
 

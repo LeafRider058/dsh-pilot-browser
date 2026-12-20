@@ -16,6 +16,7 @@ import {
 import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-tracker.ts'
 import { BrowserInstaller } from './browser-installer.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
+import { captureTabScreenshot, inspectElementAtPoint } from './element-inspector.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
 import {
   checkRouteAccess,
@@ -25,6 +26,7 @@ import {
 } from './local-auth.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
 import { SettingsStore } from './settings-store.ts'
+import { loadPilotBrowserSkill } from './skill-loader.ts'
 
 declare const __DPB_VERSION__: string | undefined
 
@@ -49,6 +51,7 @@ export interface HostContextLike extends AgentEventBusLike {
   webServer: HostWebServerLike
   connection?: ConnectionTrustLike
   tools?: ToolRegistryLike
+  skills?: { register(skill: unknown): () => void }
   browserUse?: {
     register?(name: string): () => void | Promise<void>
   }
@@ -119,8 +122,22 @@ export function apply(ctx: HostContextLike): void {
     await tab.screencast.setVisible(anyVisible)
   }
 
+  let activeToolsRegistry: ToolRegistryLike | null = null
+  let disposeTools: (() => void) | null = null
+
+  const mountTools = (registry: ToolRegistryLike): void => {
+    disposeTools?.()
+    activeToolsRegistry = registry
+    const progressive =
+      settingsStore.get().progressiveTools || process.env.DSH_PILOT_BROWSER_PROGRESSIVE_TOOLS === '1'
+    disposeTools = registerPilotBrowserTools(registry, manager, tracker, { progressive })
+  }
+
   const disposeSettingsSub = settingsStore.subscribe((next, prev) => {
     void manager.applySettings(next, prev)
+    if (next.progressiveTools !== prev.progressiveTools && activeToolsRegistry) {
+      mountTools(activeToolsRegistry)
+    }
     for (const client of wss.clients) {
       sendJson(client, { type: 'settings_updated', settings: next })
     }
@@ -481,6 +498,43 @@ export function apply(ctx: HostContextLike): void {
             case 'dialog_action':
               await manager.resolveDialog(tab, msg.dialogId, msg.accept, msg.promptText)
               break
+            case 'inspect_point': {
+              const element = await inspectElementAtPoint(tab, msg.x, msg.y)
+              let screenshotPath: string | undefined
+              if (msg.capture && element) {
+                const pad = 10
+                const shot = await captureTabScreenshot(tab, {
+                  clip: {
+                    x: Math.max(0, element.bbox.x - pad),
+                    y: Math.max(0, element.bbox.y - pad),
+                    width: element.bbox.width + pad * 2,
+                    height: element.bbox.height + pad * 2,
+                  },
+                })
+                screenshotPath = shot.path
+                manager.recordAction(tab, 'pick', `拾取元素 <${element.tag}>`, element.selector)
+              }
+              sendJson(ws, {
+                type: 'inspect_result',
+                element,
+                ...(msg.capture !== undefined ? { capture: msg.capture } : {}),
+                ...(screenshotPath ? { screenshotPath } : {}),
+              })
+              break
+            }
+            case 'capture_to_chat': {
+              const shot = await captureTabScreenshot(tab, { clip: msg.bbox })
+              manager.recordAction(tab, 'screenshot', `截图发送到对话 (${shot.width}x${shot.height})`, shot.path)
+              sendJson(ws, {
+                type: 'capture_result',
+                screenshotPath: shot.path,
+                url: tab.navState.url || tab.page.url(),
+                title: tab.navState.title,
+                width: shot.width,
+                height: shot.height,
+              })
+              break
+            }
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
@@ -673,19 +727,30 @@ export function apply(ctx: HostContextLike): void {
     },
   })
 
-  let disposeTools: (() => void) | null = null
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], (scope) => {
       if (scope.tools) {
-        disposeTools = registerPilotBrowserTools(scope.tools, manager, tracker)
+        mountTools(scope.tools)
         scope.effect(() => () => {
           disposeTools?.()
           disposeTools = null
+          activeToolsRegistry = null
         }, 'dsh-pilot-browser: tools')
       }
     })
+    ctx.inject(['skills'], (scope) => {
+      if (scope.skills?.register) {
+        scope.effect(() => {
+          try {
+            return scope.skills!.register(loadPilotBrowserSkill())
+          } catch {
+            return () => {}
+          }
+        }, 'dsh-pilot-browser: skill')
+      }
+    })
   } else if (ctx.tools) {
-    disposeTools = registerPilotBrowserTools(ctx.tools, manager, tracker)
+    mountTools(ctx.tools)
   }
 
   let disposeBrowserUse: (() => void | Promise<void>) | null = null

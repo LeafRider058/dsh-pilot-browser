@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -53,6 +53,37 @@ const CAPTCHA_HTML = `<!doctype html>
 </body>
 </html>`
 
+const V3_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>V3 Features Lab</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#0f172a;color:#f8fafc;">
+  <main>
+    <h1>V3 Lab</h1>
+    <p>${'Unrelated introductory prose about history and design tokens. '.repeat(25)}</p>
+    <h2>Quantum Billing</h2>
+    <p>Billing cycles reset every 30 days with automatic invoice PDF generation.</p>
+    <p>${'More trailing documentation unrelated to billing or uploads. '.repeat(25)}</p>
+    <select id="plan">
+      <option value="free">Free Plan</option>
+      <option value="pro">Pro Plan</option>
+    </select>
+    <input id="uploader" type="file" />
+    <div id="shadow-host"></div>
+  </main>
+  <script>
+    const host = document.getElementById('shadow-host');
+    const root = host.attachShadow({ mode: 'open' });
+    const sbtn = document.createElement('button');
+    sbtn.id = 'shadow-btn';
+    sbtn.textContent = 'Shadow Action';
+    sbtn.onclick = () => { document.title = 'Shadow Clicked'; };
+    root.appendChild(sbtn);
+    console.error('V3 deliberate console error');
+    fetch('/missing-404').catch(() => {});
+  </script>
+</body>
+</html>`
+
 const exactRoutes = new Map()
 const upgradeRoutes = new Map()
 const tools = new Map()
@@ -73,6 +104,11 @@ const server = createServer((req, res) => {
   if (url.pathname === '/captcha') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     res.end(CAPTCHA_HTML)
+    return
+  }
+  if (url.pathname === '/v3') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(V3_HTML)
     return
   }
   const route = exactRoutes.get(url.pathname)
@@ -355,11 +391,69 @@ try {
   const captchaRes = await openDef.execute({ url: `${origin}/captcha` }, captchaExec)
   assert.equal(captchaRes.captchaDetected?.kind, 'cloudflare', 'expected cloudflare captchaDetected')
 
+  // 15. v0.3 verification: zero data-dpb-ref pollution, Shadow DOM, stale ref rejection, read(query), screenshot(annotate), batch, interact, diagnostics
+  const v3Exec = { signal: new AbortController().signal, agent: { id: 'v3-session', session: {} } }
+  await openDef.execute({ url: `${origin}/v3` }, v3Exec)
+  const v3Snap = await tools.get('pilot_browser_snapshot').execute({}, v3Exec)
+  assert.match(v3Snap.formattedText, /SnapshotRev: #/)
+  // Zero DOM mutation check
+  const mutatedCount = await tools.get('pilot_browser_eval').execute({ expression: 'document.querySelectorAll("[data-dpb-ref]").length' }, v3Exec)
+  assert.equal(JSON.parse(mutatedCount.resultJson), 0, 'snapshot must NOT inject data-dpb-ref attributes')
+  // Shadow DOM button discovered
+  const shadowMatch = /\[(e\d+)\].*Shadow Action/.exec(v3Snap.formattedText)
+  assert.ok(shadowMatch, `expected Shadow Action button in snapshot:\n${v3Snap.formattedText}`)
+  // Read(query) filters relevant section and saves tokens
+  const readRes = await tools.get('pilot_browser_read').execute({ query: 'invoice PDF billing', maxChars: 600 }, v3Exec)
+  assert.match(readRes.markdown, /invoice PDF/i)
+  assert.ok(readRes.savedPercent >= 50, `expected >=50% token savings, got ${readRes.savedPercent}%`)
+  // Annotated screenshot cleans up overlay
+  const shotRes = await tools.get('pilot_browser_screenshot').execute({ annotate: true }, v3Exec)
+  assert.ok(existsSync(shotRes.path), 'expected annotated screenshot saved')
+  const overlayLeft = await tools.get('pilot_browser_eval').execute({ expression: 'Boolean(document.getElementById("__dpb_som_overlay__"))' }, v3Exec)
+  assert.equal(JSON.parse(overlayLeft.resultJson), false, 'SoM overlay must be removed after screenshot')
+  // Diagnostics captures console error & 404 fetch
+  const diagRes = await tools.get('pilot_browser_diagnostics').execute({ onlyErrors: true }, v3Exec)
+  assert.ok(diagRes.consoleCount >= 1, 'expected console error captured')
+  assert.ok(diagRes.networkCount >= 1, 'expected 404 network error captured')
+  // interact select_option & upload & download_list
+  const selectMatch = /\[(e\d+)\]\s+combobox/.exec(v3Snap.formattedText)
+  assert.ok(selectMatch, 'expected <select> combobox in snapshot')
+  const selRes = await tools.get('pilot_browser_interact').execute({ action: 'select_option', ref: selectMatch[1], value: 'pro' }, v3Exec)
+  assert.equal(selRes.ok, true)
+  const planVal = await tools.get('pilot_browser_eval').execute({ expression: 'document.getElementById("plan").value' }, v3Exec)
+  assert.equal(JSON.parse(planVal.resultJson), 'pro')
+  const sampleFile = join(tempDshHome, 'upload-sample.txt')
+  writeFileSync(sampleFile, 'hello v0.3', 'utf8')
+  const fileMatch = /\[(e\d+)\].*uploader|\[(e\d+)\]\s+button\s+"选择文件"/.exec(v3Snap.formattedText)
+  if (fileMatch) {
+    const upRef = fileMatch[1] || fileMatch[2]
+    const upRes = await tools.get('pilot_browser_interact').execute({ action: 'upload', ref: upRef, files: [sampleFile] }, v3Exec)
+    assert.equal(upRes.ok, true)
+  }
+  const dlList = await tools.get('pilot_browser_interact').execute({ action: 'download_list' }, v3Exec)
+  assert.equal(dlList.ok, true)
+  // batch clicks shadow button and checks title change via observed
+  const batchRes = await tools.get('pilot_browser_batch').execute({
+    steps: [
+      { action: 'click', ref: shadowMatch[1] },
+      { action: 'wait', ms: 50 },
+    ],
+  }, v3Exec)
+  assert.equal(batchRes.completed, 2)
+  const sTitle = await tools.get('pilot_browser_eval').execute({ expression: 'document.title' }, v3Exec)
+  assert.equal(JSON.parse(sTitle.resultJson), 'Shadow Clicked')
+  // Stale ref rejected after navigation
+  await openDef.execute({ url: `${origin}/search` }, v3Exec)
+  await assert.rejects(
+    clickDef.execute({ ref: shadowMatch[1] }, v3Exec),
+    /未找到引用元素/,
+  )
+
   lateWs.close()
   revealWs.close()
   ws.close()
   console.log(
-    `[smoke-ai] ALL 11 TOOLS PASSED: cursorEvents=${cursorEvents.length}, hudEvents=${hudPhases.length}, frames=${frameCount}`,
+    `[smoke-ai] ALL 16 TOOLS PASSED: cursorEvents=${cursorEvents.length}, hudEvents=${hudPhases.length}, frames=${frameCount}`,
   )
 } finally {
   for (const cleanup of cleanups.reverse()) {

@@ -1,4 +1,4 @@
-/** ARIA/DOM interactive element snapshot engine with [e1]..[eN] ref mapping and live bounding boxes. */
+/** Zero-DOM-pollution CDP AXTree + Shadow DOM / OOPIF hybrid snapshot engine & observed delta helpers. */
 
 import type { ElementBBox } from '../shared/protocol.ts'
 import { raceWithSignal } from './abort-utils.ts'
@@ -12,6 +12,11 @@ export interface SnapshotRefTarget {
   readonly value?: string
   readonly disabled?: boolean
   readonly checked?: boolean
+  readonly offscreen?: boolean
+  readonly backendNodeId?: number
+  readonly selector?: string
+  readonly frameIndex?: number
+  readonly snapshotRev: number
   readonly bbox: ElementBBox
   readonly cx: number
   readonly cy: number
@@ -20,6 +25,7 @@ export interface SnapshotRefTarget {
 export interface PageSnapshotResult {
   readonly url: string
   readonly title: string
+  readonly snapshotRev: number
   readonly viewport: { readonly width: number; readonly height: number }
   readonly scroll: { readonly x: number; readonly y: number; readonly maxX: number; readonly maxY: number }
   readonly elements: readonly SnapshotRefTarget[]
@@ -27,23 +33,209 @@ export interface PageSnapshotResult {
   readonly formattedText: string
 }
 
-interface RawEvaluateSnapshot {
-  url: string
-  title: string
-  scroll: { x: number; y: number; maxX: number; maxY: number }
-  elements: Array<{
-    ref: string
-    role: string
-    name: string
-    tag: string
-    value?: string
-    disabled?: boolean
-    checked?: boolean
-    bbox: ElementBBox
-    cx: number
-    cy: number
-  }>
-  summary: string
+export interface ActionPreState {
+  readonly url: string
+  readonly title: string
+  readonly scrollX: number
+  readonly scrollY: number
+  readonly tabCount: number
+}
+
+export interface ObservedChange {
+  readonly urlChanged?: string
+  readonly titleChanged?: string
+  readonly scrollDelta?: { readonly dx: number; readonly dy: number }
+  readonly newTabsOpened?: number
+  readonly dialogOpened?: string
+  readonly focused?: string
+}
+
+const INTERACTIVE_AX_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'checkbox',
+  'radio',
+  'switch',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'slider',
+  'spinbutton',
+  'treeitem',
+])
+
+interface RawAxNode {
+  ignored?: boolean
+  role?: { value?: string }
+  name?: { value?: string }
+  value?: { value?: unknown }
+  backendDOMNodeId?: number
+  properties?: Array<{ name?: string; value?: { value?: unknown } }>
+}
+
+interface FrameTreeNode {
+  frame?: { id?: string }
+  childFrames?: FrameTreeNode[]
+}
+
+function cleanLabel(raw: unknown, max = 90): string {
+  if (raw === undefined || raw === null) return ''
+  const s = String(raw).replace(/\s+/g, ' ').trim()
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s
+}
+
+function collectFrameIds(node: FrameTreeNode | undefined, out: string[], limit = 8): void {
+  if (!node || out.length >= limit) return
+  if (node.childFrames) {
+    for (const child of node.childFrames) {
+      const id = child.frame?.id
+      if (id && out.length < limit) out.push(id)
+      collectFrameIds(child, out, limit)
+    }
+  }
+}
+
+async function getBBoxByBackendNodeId(
+  tab: ManagedTab,
+  backendNodeId: number,
+): Promise<ElementBBox | null> {
+  try {
+    const model = await tab.cdp.send('DOM.getBoxModel', { backendNodeId }) as {
+      model?: { border?: number[]; content?: number[] }
+    }
+    const quad = model?.model?.border ?? model?.model?.content
+    if (Array.isArray(quad) && quad.length >= 8) {
+      const xs = [quad[0], quad[2], quad[4], quad[6]]
+      const ys = [quad[1], quad[3], quad[5], quad[7]]
+      const minX = Math.min(...xs)
+      const minY = Math.min(...ys)
+      const width = Math.max(0, Math.max(...xs) - minX)
+      const height = Math.max(0, Math.max(...ys) - minY)
+      if (width >= 2 && height >= 2) {
+        return {
+          x: Math.round(minX),
+          y: Math.round(minY),
+          width: Math.round(width),
+          height: Math.round(height),
+        }
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  try {
+    const resolved = await tab.cdp.send('DOM.resolveNode', { backendNodeId }) as {
+      object?: { objectId?: string }
+    }
+    const objectId = resolved?.object?.objectId
+    if (!objectId) return null
+    const evalRes = await tab.cdp.send('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: `function() {
+        const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;
+        if (!r || r.width < 2 || r.height < 2) return null;
+        return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+      }`,
+      returnByValue: true,
+    }) as { result?: { value?: ElementBBox | null } }
+    return evalRes?.result?.value ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function capturePreActionState(tab: ManagedTab, tabCount: number): Promise<ActionPreState> {
+  let scrollX = 0
+  let scrollY = 0
+  let title = tab.navState.title
+  if (!tab.page.isClosed()) {
+    try {
+      const st = await tab.page.evaluate(() => ({
+        x: Math.round(window.scrollX),
+        y: Math.round(window.scrollY),
+        title: document.title || '',
+      }))
+      scrollX = st.x
+      scrollY = st.y
+      title = st.title || title
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    url: tab.page.isClosed() ? tab.navState.url : tab.page.url(),
+    title,
+    scrollX,
+    scrollY,
+    tabCount,
+  }
+}
+
+export async function computeObservedDelta(
+  tab: ManagedTab,
+  before: ActionPreState,
+  tabCount: number,
+): Promise<ObservedChange> {
+  const afterUrl = tab.page.isClosed() ? tab.navState.url : tab.page.url()
+  let afterTitle = before.title
+  let afterScrollX = before.scrollX
+  let afterScrollY = before.scrollY
+  let focused = ''
+
+  if (!tab.page.isClosed()) {
+    try {
+      const st = await tab.page.evaluate(() => {
+        const ae = document.activeElement
+        let focusDesc = ''
+        if (ae && ae !== document.body && ae !== document.documentElement) {
+          focusDesc = ae.tagName.toLowerCase()
+          if (ae.id) focusDesc += `#${ae.id}`
+          const lbl = ae.getAttribute('aria-label') || ae.getAttribute('placeholder') || ''
+          if (lbl) focusDesc += `[${lbl.slice(0, 30)}]`
+        }
+        return {
+          title: document.title || '',
+          x: Math.round(window.scrollX),
+          y: Math.round(window.scrollY),
+          focusDesc,
+        }
+      })
+      afterTitle = st.title
+      afterScrollX = st.x
+      afterScrollY = st.y
+      focused = st.focusDesc
+    } catch {
+      // ignore
+    }
+  }
+
+  const dx = afterScrollX - before.scrollX
+  const dy = afterScrollY - before.scrollY
+  return {
+    ...(afterUrl !== before.url ? { urlChanged: afterUrl } : {}),
+    ...(afterTitle !== before.title ? { titleChanged: afterTitle } : {}),
+    ...(Math.abs(dx) > 10 || Math.abs(dy) > 10 ? { scrollDelta: { dx, dy } } : {}),
+    ...(tabCount > before.tabCount ? { newTabsOpened: tabCount - before.tabCount } : {}),
+    ...(tab.pendingDialog ? { dialogOpened: `${tab.pendingDialog.info.type}: ${tab.pendingDialog.info.message.slice(0, 60)}` } : {}),
+    ...(focused ? { focused } : {}),
+  }
+}
+
+export function formatObservedDelta(delta: ObservedChange): string {
+  const parts: string[] = []
+  if (delta.urlChanged) parts.push(`url->${delta.urlChanged}`)
+  if (delta.titleChanged) parts.push(`title=${JSON.stringify(delta.titleChanged)}`)
+  if (delta.scrollDelta) parts.push(`scroll(${delta.scrollDelta.dx >= 0 ? '+' : ''}${delta.scrollDelta.dx},${delta.scrollDelta.dy >= 0 ? '+' : ''}${delta.scrollDelta.dy})`)
+  if (delta.newTabsOpened) parts.push(`+${delta.newTabsOpened} tab(s)`)
+  if (delta.dialogOpened) parts.push(`dialog(${delta.dialogOpened})`)
+  if (delta.focused) parts.push(`focus=${delta.focused}`)
+  return parts.join('; ')
 }
 
 export async function capturePageSnapshot(
@@ -53,217 +245,376 @@ export async function capturePageSnapshot(
   const maxElements = Math.max(10, Math.min(250, options?.maxElements ?? 120))
   const maxSummaryChars = Math.max(500, Math.min(8000, options?.maxSummaryChars ?? 3000))
 
-  const raw = await raceWithSignal(
-    tab.page.evaluate(
-    ({ limit, summaryCap }) => {
-      // Clear previous ref markers
-      for (const prev of document.querySelectorAll('[data-dpb-ref]')) {
-        prev.removeAttribute('data-dpb-ref')
+  tab.snapshotRev += 1
+  const rev = tab.snapshotRev
+  const collected: Array<Omit<SnapshotRefTarget, 'ref'>> = []
+
+  // 1. Primary pass: CDP Accessibility Tree (zero DOM mutation, supports OOPIF child frames)
+  try {
+    await tab.cdp.send('Accessibility.enable').catch(() => undefined)
+    await tab.cdp.send('DOM.enable').catch(() => undefined)
+
+    const axFrames: Array<{ frameIndex: number; nodes: RawAxNode[] }> = []
+    const mainAx = await raceWithSignal(
+      tab.cdp.send('Accessibility.getFullAXTree') as Promise<{ nodes?: RawAxNode[] }>,
+      options?.signal,
+    )
+    if (Array.isArray(mainAx?.nodes)) {
+      axFrames.push({ frameIndex: 0, nodes: mainAx.nodes })
+    }
+
+    const frameTree = await raceWithSignal(
+      tab.cdp.send('Page.getFrameTree') as Promise<{ frameTree?: FrameTreeNode }>,
+      options?.signal,
+    ).catch(() => null)
+    const childFrameIds: string[] = []
+    collectFrameIds(frameTree?.frameTree, childFrameIds, 6)
+    for (let i = 0; i < childFrameIds.length; i += 1) {
+      try {
+        const subAx = await raceWithSignal(
+          tab.cdp.send('Accessibility.getFullAXTree', { frameId: childFrameIds[i] }) as Promise<{ nodes?: RawAxNode[] }>,
+          options?.signal,
+        )
+        if (Array.isArray(subAx?.nodes)) {
+          axFrames.push({ frameIndex: i + 1, nodes: subAx.nodes })
+        }
+      } catch {
+        // ignore detached or restricted frames
       }
+    }
 
-      const selector = [
-        'a[href]',
-        'button',
-        'input:not([type="hidden"])',
-        'textarea',
-        'select',
-        '[role="button"]',
-        '[role="link"]',
-        '[role="textbox"]',
-        '[role="searchbox"]',
-        '[role="combobox"]',
-        '[role="checkbox"]',
-        '[role="radio"]',
-        '[role="tab"]',
-        '[role="menuitem"]',
-        '[contenteditable="true"]',
-        '[onclick]',
-        '[tabindex]:not([tabindex="-1"])',
-      ].join(',')
+    for (const frame of axFrames) {
+      for (const node of frame.nodes) {
+        if (collected.length >= maxElements) break
+        if (node.ignored || !node.backendDOMNodeId) continue
+        const role = String(node.role?.value || '').toLowerCase()
+        if (!INTERACTIVE_AX_ROLES.has(role)) continue
 
-      const isVisible = (el: Element): boolean => {
-        const style = window.getComputedStyle(el)
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-          return false
+        const bbox = await getBBoxByBackendNodeId(tab, node.backendDOMNodeId)
+        if (!bbox) continue
+        if (bbox.y + bbox.height < -40 || bbox.y > tab.viewport.height + 1200) continue
+
+        const cx = Math.round(bbox.x + bbox.width / 2)
+        const cy = Math.round(bbox.y + bbox.height / 2)
+        const offscreen =
+          bbox.y + bbox.height < 0 ||
+          bbox.y > tab.viewport.height ||
+          bbox.x + bbox.width < 0 ||
+          bbox.x > tab.viewport.width
+
+        const propMap = new Map<string, unknown>()
+        for (const p of node.properties ?? []) {
+          if (p.name) propMap.set(p.name, p.value?.value)
         }
-        const rect = el.getBoundingClientRect()
-        return rect.width >= 2 && rect.height >= 2
-      }
+        const disabled = propMap.get('disabled') === true ? true : undefined
+        const checkedRaw = propMap.get('checked')
+        const checked = checkedRaw === true || checkedRaw === 'true'
+          ? true
+          : checkedRaw === false || checkedRaw === 'false'
+            ? false
+            : undefined
+        const rawVal = node.value?.value
+        const value = typeof rawVal === 'string' && rawVal.length > 0 ? cleanLabel(rawVal, 60) : undefined
 
-      const cleanText = (str: string | null | undefined, max = 90): string => {
-        if (!str) return ''
-        const collapsed = str.replace(/\s+/g, ' ').trim()
-        return collapsed.length > max ? `${collapsed.slice(0, max - 1)}…` : collapsed
-      }
-
-      const inferRole = (el: Element): string => {
-        const explicit = el.getAttribute('role')
-        if (explicit) return explicit
-        const tag = el.tagName.toLowerCase()
-        if (tag === 'a') return 'link'
-        if (tag === 'button') return 'button'
-        if (tag === 'textarea') return 'textbox'
-        if (tag === 'select') return 'combobox'
-        if (tag === 'input') {
-          const t = ((el as HTMLInputElement).type || 'text').toLowerCase()
-          if (t === 'checkbox') return 'checkbox'
-          if (t === 'radio') return 'radio'
-          if (t === 'submit' || t === 'button' || t === 'reset') return 'button'
-          if (t === 'search') return 'searchbox'
-          return 'textbox'
-        }
-        if (el.getAttribute('contenteditable') === 'true') return 'textbox'
-        return tag
-      }
-
-      const inferName = (el: Element): string => {
-        const aria = el.getAttribute('aria-label')
-        if (aria) return cleanText(aria)
-        const labelledBy = el.getAttribute('aria-labelledby')
-        if (labelledBy) {
-          const parts = labelledBy
-            .split(/\s+/)
-            .map((id) => document.getElementById(id)?.textContent || '')
-            .join(' ')
-          if (parts.trim()) return cleanText(parts)
-        }
-        if (el.id) {
-          const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
-          if (label?.textContent) return cleanText(label.textContent)
-        }
-        const placeholder = el.getAttribute('placeholder')
-        if (placeholder) return cleanText(placeholder)
-        const title = el.getAttribute('title')
-        if (title) return cleanText(title)
-        const alt = el.getAttribute('alt')
-        if (alt) return cleanText(alt)
-        const text = cleanText((el as HTMLElement).innerText || el.textContent)
-        if (text) return text
-        if (el instanceof HTMLInputElement && el.value && el.type !== 'password') {
-          return cleanText(el.value)
-        }
-        return ''
-      }
-
-      const elements: RawEvaluateSnapshot['elements'] = []
-      const seen = new Set<Element>()
-      let counter = 0
-
-      for (const el of document.querySelectorAll(selector)) {
-        if (seen.has(el)) continue
-        seen.add(el)
-        if (!isVisible(el)) continue
-
-        const rect = el.getBoundingClientRect()
-        // Keep elements inside or reasonably near the current scroll container
-        if (rect.bottom < -40 || rect.top > window.innerHeight + 1200) continue
-
-        counter += 1
-        const ref = `e${counter}`
-        el.setAttribute('data-dpb-ref', ref)
-
-        const role = inferRole(el)
-        const name = inferName(el)
-        const tag = el.tagName.toLowerCase()
-        const bbox = {
-          x: Math.round(rect.left),
-          y: Math.round(rect.top),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        }
-        const cx = Math.round(rect.left + rect.width / 2)
-        const cy = Math.round(rect.top + rect.height / 2)
-
-        const item: RawEvaluateSnapshot['elements'][number] = {
-          ref,
+        collected.push({
           role,
-          name,
-          tag,
+          name: cleanLabel(node.name?.value),
+          tag: role,
+          ...(value !== undefined ? { value } : {}),
+          ...(disabled ? { disabled } : {}),
+          ...(checked !== undefined ? { checked } : {}),
+          ...(offscreen ? { offscreen } : {}),
+          backendNodeId: node.backendDOMNodeId,
+          frameIndex: frame.frameIndex,
+          snapshotRev: rev,
           bbox,
           cx,
           cy,
+        })
+      }
+      if (collected.length >= maxElements) break
+    }
+  } catch {
+    // Proceed cleanly with read-only Shadow DOM JS scan below
+  }
+
+  // 2. Read-only Shadow-DOM-piercing JS scan (no DOM attributes written!) + page summary
+  const domScan = await raceWithSignal(
+    tab.page.evaluate(
+      ({ limit, summaryCap }) => {
+        const selector = [
+          'a[href]',
+          'button',
+          'input:not([type="hidden"])',
+          'textarea',
+          'select',
+          '[role="button"]',
+          '[role="link"]',
+          '[role="textbox"]',
+          '[role="searchbox"]',
+          '[role="combobox"]',
+          '[role="checkbox"]',
+          '[role="radio"]',
+          '[role="tab"]',
+          '[role="menuitem"]',
+          '[contenteditable="true"]',
+          '[onclick]',
+          '[tabindex]:not([tabindex="-1"])',
+        ].join(',')
+
+        const isVisible = (el: Element): boolean => {
+          const style = window.getComputedStyle(el)
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+            return false
+          }
+          const rect = el.getBoundingClientRect()
+          return rect.width >= 2 && rect.height >= 2
         }
 
-        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-          if (el.type !== 'password' && el.value) {
-            item.value = cleanText(el.value, 60)
-          }
-          if (el.disabled) item.disabled = true
-          if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
-            item.checked = el.checked
-          }
-        } else if (el.getAttribute('aria-disabled') === 'true') {
-          item.disabled = true
+        const cleanText = (str: string | null | undefined, max = 90): string => {
+          if (!str) return ''
+          const collapsed = str.replace(/\s+/g, ' ').trim()
+          return collapsed.length > max ? `${collapsed.slice(0, max - 1)}…` : collapsed
         }
 
-        elements.push(item)
-        if (elements.length >= limit) break
-      }
+        const inferRole = (el: Element): string => {
+          const explicit = el.getAttribute('role')
+          if (explicit) return explicit
+          const tag = el.tagName.toLowerCase()
+          if (tag === 'a') return 'link'
+          if (tag === 'button') return 'button'
+          if (tag === 'textarea') return 'textbox'
+          if (tag === 'select') return 'combobox'
+          if (tag === 'input') {
+            const t = ((el as HTMLInputElement).type || 'text').toLowerCase()
+            if (t === 'checkbox') return 'checkbox'
+            if (t === 'radio') return 'radio'
+            if (t === 'submit' || t === 'button' || t === 'reset') return 'button'
+            if (t === 'search') return 'searchbox'
+            return 'textbox'
+          }
+          if (el.getAttribute('contenteditable') === 'true') return 'textbox'
+          return tag
+        }
 
-      const rawBodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
-      const summary = rawBodyText.length > summaryCap
-        ? `${rawBodyText.slice(0, summaryCap - 1)}…`
-        : rawBodyText
+        const inferName = (el: Element, root: Document | ShadowRoot): string => {
+          const aria = el.getAttribute('aria-label')
+          if (aria) return cleanText(aria)
+          const labelledBy = el.getAttribute('aria-labelledby')
+          if (labelledBy) {
+            const parts = labelledBy
+              .split(/\s+/)
+              .map((id) => (root as Document).getElementById?.(id)?.textContent || document.getElementById(id)?.textContent || '')
+              .join(' ')
+            if (parts.trim()) return cleanText(parts)
+          }
+          if (el.id) {
+            const label = root.querySelector(`label[for="${CSS.escape(el.id)}"]`)
+            if (label?.textContent) return cleanText(label.textContent)
+          }
+          const placeholder = el.getAttribute('placeholder')
+          if (placeholder) return cleanText(placeholder)
+          const title = el.getAttribute('title')
+          if (title) return cleanText(title)
+          const alt = el.getAttribute('alt')
+          if (alt) return cleanText(alt)
+          const text = cleanText((el as HTMLElement).innerText || el.textContent)
+          if (text) return text
+          if (el instanceof HTMLInputElement && el.value && el.type !== 'password') {
+            return cleanText(el.value)
+          }
+          return ''
+        }
 
-      const docEl = document.documentElement
-      return {
-        url: window.location.href,
-        title: document.title || '',
-        scroll: {
-          x: Math.round(window.scrollX),
-          y: Math.round(window.scrollY),
-          maxX: Math.max(0, Math.round((docEl?.scrollWidth || 0) - window.innerWidth)),
-          maxY: Math.max(0, Math.round((docEl?.scrollHeight || 0) - window.innerHeight)),
-        },
-        elements,
-        summary,
-      }
-    },
-    { limit: maxElements, summaryCap: maxSummaryChars },
-  ),
+        const buildSelector = (node: Element): string => {
+          if (node.id && /^[a-zA-Z][\w-]*$/.test(node.id)) return `#${node.id}`
+          const parts: string[] = []
+          let cur: Element | null = node
+          let depth = 0
+          while (cur && cur !== document.body && cur !== document.documentElement && depth < 5) {
+            if (cur.id && /^[a-zA-Z][\w-]*$/.test(cur.id)) {
+              parts.unshift(`#${cur.id}`)
+              break
+            }
+            let part = cur.tagName.toLowerCase()
+            const parent: Element | null = cur.parentElement
+            if (parent) {
+              const sibs = [...parent.children].filter((c) => c.tagName === cur!.tagName)
+              if (sibs.length > 1) part += `:nth-of-type(${sibs.indexOf(cur) + 1})`
+            }
+            parts.unshift(part)
+            cur = parent
+            depth += 1
+          }
+          return parts.join(' > ') || node.tagName.toLowerCase()
+        }
+
+        const found: Array<{
+          role: string
+          name: string
+          tag: string
+          selector: string
+          value?: string
+          disabled?: boolean
+          checked?: boolean
+          offscreen?: boolean
+          bbox: { x: number; y: number; width: number; height: number }
+          cx: number
+          cy: number
+          frameIndex: number
+        }> = []
+
+        const seen = new Set<Element>()
+        const collectFromRoot = (root: Document | ShadowRoot, ox: number, oy: number, frameIdx: number): void => {
+          if (found.length >= limit) return
+          for (const el of root.querySelectorAll(selector)) {
+            if (found.length >= limit) break
+            if (seen.has(el)) continue
+            seen.add(el)
+            if (!isVisible(el)) continue
+            const rect = el.getBoundingClientRect()
+            const x = Math.round(rect.left + ox)
+            const y = Math.round(rect.top + oy)
+            const width = Math.round(rect.width)
+            const height = Math.round(rect.height)
+            if (y + height < -40 || y > window.innerHeight + 1200) continue
+            const offscreen = y + height < 0 || y > window.innerHeight || x + width < 0 || x > window.innerWidth
+
+            const item: (typeof found)[number] = {
+              role: inferRole(el),
+              name: inferName(el, root),
+              tag: el.tagName.toLowerCase(),
+              selector: buildSelector(el),
+              ...(offscreen ? { offscreen } : {}),
+              bbox: { x, y, width, height },
+              cx: Math.round(x + width / 2),
+              cy: Math.round(y + height / 2),
+              frameIndex: frameIdx,
+            }
+            if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+              if (el.type !== 'password' && el.value) item.value = cleanText(el.value, 60)
+              if (el.disabled) item.disabled = true
+              if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+                item.checked = el.checked
+              }
+            } else if (el.getAttribute('aria-disabled') === 'true') {
+              item.disabled = true
+            }
+            found.push(item)
+          }
+
+          // Traverse open Shadow DOM hosts
+          for (const host of root.querySelectorAll('*')) {
+            if (found.length >= limit) break
+            if (host.shadowRoot) {
+              collectFromRoot(host.shadowRoot, ox, oy, frameIdx)
+            }
+          }
+
+          // Traverse same-origin iframes (best effort)
+          for (const iframe of root.querySelectorAll('iframe')) {
+            if (found.length >= limit) break
+            try {
+              const doc = (iframe as HTMLIFrameElement).contentDocument
+              if (doc) {
+                const r = iframe.getBoundingClientRect()
+                collectFromRoot(doc, ox + r.left, oy + r.top, frameIdx + 1)
+              }
+            } catch {
+              // cross-origin iframe handled by CDP OOPIF pass
+            }
+          }
+        }
+
+        collectFromRoot(document, 0, 0, 0)
+
+        const rawBodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
+        const summary = rawBodyText.length > summaryCap
+          ? `${rawBodyText.slice(0, summaryCap - 1)}…`
+          : rawBodyText
+        const docEl = document.documentElement
+
+        return {
+          url: window.location.href,
+          title: document.title || '',
+          scroll: {
+            x: Math.round(window.scrollX),
+            y: Math.round(window.scrollY),
+            maxX: Math.max(0, Math.round((docEl?.scrollWidth || 0) - window.innerWidth)),
+            maxY: Math.max(0, Math.round((docEl?.scrollHeight || 0) - window.innerHeight)),
+          },
+          elements: found,
+          summary,
+        }
+      },
+      { limit: maxElements, summaryCap: maxSummaryChars },
+    ),
     options?.signal,
   )
 
+  // Merge Shadow DOM / same-origin iframe supplement deduplicating against AX nodes
+  for (const el of domScan.elements) {
+    if (collected.length >= maxElements) break
+    const isDup = collected.some(
+      (existing) =>
+        Math.abs(existing.cx - el.cx) <= 6 &&
+        Math.abs(existing.cy - el.cy) <= 6,
+    )
+    if (isDup) continue
+    collected.push({
+      ...el,
+      snapshotRev: rev,
+    })
+  }
+
+  const elements: SnapshotRefTarget[] = collected.map((el, idx) => ({
+    ...el,
+    ref: `e${idx + 1}`,
+  }))
+
   tab.refMap.clear()
-  for (const el of raw.elements) {
+  for (const el of elements) {
     tab.refMap.set(el.ref, el)
   }
 
   const lines: string[] = [
-    `Page: ${raw.title || '(untitled)'}`,
-    `URL: ${raw.url}`,
-    `Viewport: ${tab.viewport.width}x${tab.viewport.height} | Scroll: (${raw.scroll.x}, ${raw.scroll.y}) / max (${raw.scroll.maxX}, ${raw.scroll.maxY})`,
+    `Page: ${domScan.title || '(untitled)'}`,
+    `URL: ${domScan.url}`,
+    `SnapshotRev: #${rev} | Viewport: ${tab.viewport.width}x${tab.viewport.height} | Scroll: (${domScan.scroll.x}, ${domScan.scroll.y}) / max (${domScan.scroll.maxX}, ${domScan.scroll.maxY})`,
     '',
-    `Interactive Elements (${raw.elements.length}):`,
+    `Interactive Elements (${elements.length}):`,
   ]
 
-  for (const el of raw.elements) {
+  for (const el of elements) {
     const flags: string[] = []
     if (el.value !== undefined) flags.push(`value=${JSON.stringify(el.value)}`)
     if (el.checked !== undefined) flags.push(`checked=${String(el.checked)}`)
     if (el.disabled) flags.push('disabled')
+    if (el.offscreen) flags.push('offscreen')
     const flagStr = flags.length > 0 ? ` [${flags.join(', ')}]` : ''
     const labelStr = el.name ? ` ${JSON.stringify(el.name)}` : ''
     lines.push(`- [${el.ref}] ${el.role}${labelStr}${flagStr} @ (${el.cx}, ${el.cy})`)
   }
 
-  if (raw.summary) {
-    lines.push('', 'Page Text Summary:', raw.summary)
+  if (domScan.summary) {
+    lines.push('', 'Page Text Summary:', domScan.summary)
   }
 
   return {
-    url: raw.url,
-    title: raw.title,
+    url: domScan.url,
+    title: domScan.title,
+    snapshotRev: rev,
     viewport: { width: tab.viewport.width, height: tab.viewport.height },
-    scroll: raw.scroll,
-    elements: raw.elements,
-    summary: raw.summary,
+    scroll: domScan.scroll,
+    elements,
+    summary: domScan.summary,
     formattedText: lines.join('\n'),
   }
 }
 
 /**
- * Resolve a `[ref]` target to live viewport coordinates, scrolling into view if needed.
+ * Resolve a `[ref]` target strictly against the current snapshotRev.
+ * Returns null if missing, stale after navigation, or detached from DOM (never blindly clicks stale coords).
  */
 export async function resolveRefTarget(
   tab: ManagedTab,
@@ -272,42 +623,84 @@ export async function resolveRefTarget(
 ): Promise<SnapshotRefTarget | null> {
   const cleanRef = ref.trim().replace(/^\[|\]$/g, '')
   const cached = tab.refMap.get(cleanRef)
-  if (!cached) return null
-
-  try {
-    const live = await raceWithSignal(
-      tab.page.evaluate((targetRef) => {
-      const el = document.querySelector(`[data-dpb-ref="${targetRef}"]`)
-      if (!el) return null
-      let rect = el.getBoundingClientRect()
-      if (rect.top < 0 || rect.bottom > window.innerHeight || rect.left < 0 || rect.right > window.innerWidth) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior })
-        rect = el.getBoundingClientRect()
-      }
-      return {
-        bbox: {
-          x: Math.round(rect.left),
-          y: Math.round(rect.top),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        },
-        cx: Math.round(rect.left + rect.width / 2),
-        cy: Math.round(rect.top + rect.height / 2),
-      }
-    }, cleanRef),
-      signal,
-    )
-
-    if (!live) return cached
-    const updated: SnapshotRefTarget = {
-      ...cached,
-      bbox: live.bbox,
-      cx: live.cx,
-      cy: live.cy,
-    }
-    tab.refMap.set(cleanRef, updated)
-    return updated
-  } catch {
-    return cached
+  if (!cached || cached.snapshotRev !== tab.snapshotRev) {
+    return null
   }
+
+  if (cached.backendNodeId) {
+    try {
+      await raceWithSignal(
+        tab.cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: cached.backendNodeId }).catch(() => undefined),
+        signal,
+      )
+      const liveBBox = await raceWithSignal(getBBoxByBackendNodeId(tab, cached.backendNodeId), signal)
+      if (!liveBBox) return null
+      const updated: SnapshotRefTarget = {
+        ...cached,
+        bbox: liveBBox,
+        cx: Math.round(liveBBox.x + liveBBox.width / 2),
+        cy: Math.round(liveBBox.y + liveBBox.height / 2),
+      }
+      tab.refMap.set(cleanRef, updated)
+      return updated
+    } catch {
+      return null
+    }
+  }
+
+  if (cached.selector) {
+    try {
+      const live = await raceWithSignal(
+        tab.page.evaluate((sel) => {
+          const findDeep = (root: Document | ShadowRoot): Element | null => {
+            try {
+              const direct = root.querySelector(sel)
+              if (direct) return direct
+            } catch {
+              return null
+            }
+            for (const host of root.querySelectorAll('*')) {
+              if (host.shadowRoot) {
+                const inner = findDeep(host.shadowRoot)
+                if (inner) return inner
+              }
+            }
+            return null
+          }
+          const el = findDeep(document)
+          if (!el) return null
+          let rect = el.getBoundingClientRect()
+          if (rect.top < 0 || rect.bottom > window.innerHeight || rect.left < 0 || rect.right > window.innerWidth) {
+            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior })
+            rect = el.getBoundingClientRect()
+          }
+          if (rect.width < 2 || rect.height < 2) return null
+          return {
+            bbox: {
+              x: Math.round(rect.left),
+              y: Math.round(rect.top),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+            },
+            cx: Math.round(rect.left + rect.width / 2),
+            cy: Math.round(rect.top + rect.height / 2),
+          }
+        }, cached.selector),
+        signal,
+      )
+      if (!live) return null
+      const updated: SnapshotRefTarget = {
+        ...cached,
+        bbox: live.bbox,
+        cx: live.cx,
+        cy: live.cy,
+      }
+      tab.refMap.set(cleanRef, updated)
+      return updated
+    } catch {
+      return null
+    }
+  }
+
+  return null
 }
