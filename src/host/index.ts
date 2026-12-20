@@ -4,7 +4,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
+  BOOKMARKS_PATH,
   COOKIES_PATH,
+  DOCTOR_PATH,
+  HISTORY_PATH,
   INSTALL_BROWSER_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
@@ -14,6 +17,7 @@ import {
   type PilotBrowserSettings,
 } from '../shared/protocol.ts'
 import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-tracker.ts'
+import { BookmarksHistoryStore } from './bookmarks-history-store.ts'
 import { BrowserInstaller } from './browser-installer.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { captureTabScreenshot, inspectElementAtPoint } from './element-inspector.ts'
@@ -21,9 +25,16 @@ import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './inpu
 import {
   checkRouteAccess,
   refuseUpgrade,
+  validateCdpEndpoint,
   validateExecutablePath,
   type ConnectionTrustLike,
 } from './local-auth.ts'
+import {
+  clearFindInPage,
+  extractSelectedText,
+  findInPage,
+  queryContextMenuTarget,
+} from './page-interactions.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
 import { SettingsStore } from './settings-store.ts'
 import { loadPilotBrowserSkill } from './skill-loader.ts'
@@ -95,7 +106,8 @@ function readJsonBody(req: IncomingMessage, maxBytes = 32 * 1024): Promise<Recor
 
 export function apply(ctx: HostContextLike): void {
   const settingsStore = new SettingsStore()
-  const manager = new BrowserSessionManager(settingsStore)
+  const bookmarksHistory = new BookmarksHistoryStore()
+  const manager = new BrowserSessionManager(settingsStore, undefined, bookmarksHistory)
   const installer = new BrowserInstaller({
     detector: () => manager.detectBrowser(),
   })
@@ -535,6 +547,29 @@ export function apply(ctx: HostContextLike): void {
               })
               break
             }
+            case 'copy_selection': {
+              manager.touchTab(tab)
+              const text = await extractSelectedText(tab)
+              sendJson(ws, { type: 'clipboard_text', text })
+              break
+            }
+            case 'find_in_page': {
+              manager.touchTab(tab)
+              const res = await findInPage(tab, msg.query, msg.direction)
+              sendJson(ws, { type: 'find_result', ...res })
+              break
+            }
+            case 'find_clear': {
+              await clearFindInPage(tab)
+              sendJson(ws, { type: 'find_result', query: '', activeIndex: 0, total: 0 })
+              break
+            }
+            case 'context_menu_query': {
+              manager.touchTab(tab)
+              const info = await queryContextMenuTarget(tab, msg.x, msg.y)
+              sendJson(ws, { type: 'context_menu_info', info })
+              break
+            }
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
@@ -612,6 +647,15 @@ export function apply(ctx: HostContextLike): void {
               return
             }
             body.executablePath = check.path
+          }
+          if (typeof body.cdpEndpoint === 'string') {
+            const cdpCheck = validateCdpEndpoint(body.cdpEndpoint)
+            if (!cdpCheck.ok) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ error: cdpCheck.reason }))
+              return
+            }
+            body.cdpEndpoint = cdpCheck.endpoint
           }
           const next = body.reset === true
             ? settingsStore.reset()
@@ -712,6 +756,97 @@ export function apply(ctx: HostContextLike): void {
     },
   })
 
+  const disposeBookmarksRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: BOOKMARKS_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      if (req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req)
+          const bookmark = bookmarksHistory.addBookmark(String(body.url || ''), String(body.title || ''))
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ bookmark, bookmarks: bookmarksHistory.listBookmarks() }))
+        } catch (err) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+        }
+        return
+      }
+      if (req.method === 'DELETE') {
+        try {
+          const body = await readJsonBody(req)
+          const target = String(body.id || body.url || '')
+          const removed = bookmarksHistory.removeBookmark(target)
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ removed, bookmarks: bookmarksHistory.listBookmarks() }))
+        } catch (err) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+        }
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ bookmarks: bookmarksHistory.listBookmarks() }))
+    },
+  })
+
+  const disposeHistoryRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: HISTORY_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      if (req.method === 'POST' || req.method === 'DELETE') {
+        try {
+          const body = await readJsonBody(req)
+          const removed = bookmarksHistory.removeHistory(body.all === true ? undefined : (typeof body.id === 'string' ? body.id : undefined))
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ removed, history: bookmarksHistory.listHistory() }))
+        } catch (err) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+        }
+        return
+      }
+      let q = ''
+      try {
+        q = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('q') || ''
+      } catch {
+        q = ''
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ history: bookmarksHistory.listHistory(q) }))
+    },
+  })
+
+  const disposeDoctorRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: DOCTOR_PATH,
+    auth: 'required',
+    handler: (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(manager.getDoctorReport(pkgVersion)))
+    },
+  })
+
   const disposeUpgrade = ctx.webServer.registerUpgrade({
     path: WS_PATH,
     auth: 'required',
@@ -779,6 +914,9 @@ export function apply(ctx: HostContextLike): void {
     followActiveBySession.clear()
     activeTabViewers.clear()
     disposeUpgrade()
+    disposeDoctorRoute()
+    disposeHistoryRoute()
+    disposeBookmarksRoute()
     disposeCookiesRoute()
     disposeSettingsRoute()
     disposeInstallRoute()

@@ -12,6 +12,7 @@ import {
   type CookieDomainSummary,
   type CursorEventPayload,
   type DialogKind,
+  type DoctorReport,
   type HudState,
   type PendingDialogInfo,
   type PilotBrowserSettings,
@@ -19,6 +20,7 @@ import {
   type TabSummary,
 } from '../shared/protocol.ts'
 import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
+import type { BookmarksHistoryStore } from './bookmarks-history-store.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
@@ -73,6 +75,7 @@ export interface ManagedTab {
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
   snapshotRev: number
+  lastActivityAt: number
   pausedByUser: boolean
   pendingDialog: PendingDialogEntry | null
   cursorPos: { x: number; y: number }
@@ -138,13 +141,26 @@ function buildUserAgentMetadata(major: string, platform = process.platform) {
   }
 }
 
-const LAUNCH_ARGS = [
-  '--disable-blink-features=AutomationControlled',
-  '--no-first-run',
-  '--no-default-browser-check',
-  '--autoplay-policy=document-user-activation-required',
-  '--lang=zh-CN',
-]
+export function buildChromiumLaunchArgs(opts?: {
+  readonly platform?: string
+  readonly isRoot?: boolean
+  readonly inContainer?: boolean
+}): string[] {
+  const args = [
+    '--disable-blink-features=AutomationControlled',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--autoplay-policy=document-user-activation-required',
+    '--lang=zh-CN',
+  ]
+  const platform = opts?.platform ?? process.platform
+  const isRoot = opts?.isRoot ?? (typeof process.getuid === 'function' && process.getuid() === 0)
+  const inContainer = opts?.inContainer ?? existsSync('/.dockerenv')
+  if (platform === 'linux' && (isRoot || inContainer)) {
+    args.push('--no-sandbox', '--disable-setuid-sandbox')
+  }
+  return args
+}
 
 function isPhaseBusy(phase: HudState['phase']): boolean {
   return phase === 'thinking' || phase === 'observing' || phase === 'acting' || phase === 'navigating'
@@ -152,18 +168,25 @@ function isPhaseBusy(phase: HudState['phase']): boolean {
 
 export class BrowserSessionManager {
   private browser: Browser | null = null
+  private externalCdpBrowser: Browser | null = null
   private launching: Promise<Browser> | null = null
   private sharedPersistentContext: BrowserContext | null = null
   private creatingSharedContext: Promise<BrowserContext> | null = null
   private readonly claimedInitialPages = new WeakSet<Page>()
+  private readonly managedPages = new WeakSet<Page>()
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly creatingContexts = new Map<string, Promise<BrowserContext>>()
   private readonly tabs = new Map<string, ManagedTab>()
   private readonly creatingTabs = new Map<string, Promise<ManagedTab>>()
   private readonly activeTabBySession = new Map<string, string>()
+  private readonly lastKnownUrlByTab = new Map<string, string>()
+  private readonly sleepingTabs = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url: string }>()
   private readonly revealedSessions = new Set<string>()
   private readonly settingsStore?: SettingsStore
+  private readonly bookmarksHistory?: BookmarksHistoryStore
   private readonly profileRootDir: string
+  private idleTimer: ReturnType<typeof setInterval> | null = null
+  private intentionalReset = false
   private actionSeq = 0
   private dialogSeq = 0
   private popupSeq = 0
@@ -172,9 +195,91 @@ export class BrowserSessionManager {
   onActiveTabChanged?: (sessionId: string, tab: ManagedTab) => void
   onTabsChanged?: (sessionId: string, tabs: readonly TabSummary[], activeTabId: string | null) => void
 
-  constructor(settingsStore?: SettingsStore, profileRootDir = defaultProfileRootDir()) {
+  constructor(
+    settingsStore?: SettingsStore,
+    profileRootDir = defaultProfileRootDir(),
+    bookmarksHistory?: BookmarksHistoryStore,
+  ) {
     this.settingsStore = settingsStore
     this.profileRootDir = profileRootDir
+    this.bookmarksHistory = bookmarksHistory
+    this.idleTimer = setInterval(() => {
+      void this.sweepIdleTabs()
+    }, 60_000)
+    this.idleTimer.unref?.()
+  }
+
+  touchTab(tab: ManagedTab): void {
+    tab.lastActivityAt = Date.now()
+  }
+
+  async sweepIdleTabs(now = Date.now()): Promise<boolean> {
+    if (this.disposed || this.tabs.size === 0) return false
+    const sleepMin = this.getSettings().idleSleepMinutes
+    if (!Number.isFinite(sleepMin) || sleepMin <= 0) return false
+    const thresholdMs = sleepMin * 60_000
+
+    for (const tab of this.tabs.values()) {
+      if (isPhaseBusy(tab.hud.phase)) return false
+      if (tab.pendingDialog) return false
+      if (this.hasTabListeners(tab)) return false
+      if (now - tab.lastActivityAt < thresholdMs) return false
+    }
+
+    for (const tab of this.tabs.values()) {
+      const url = tab.navState.url || this.lastKnownUrlByTab.get(tab.key) || ''
+      this.sleepingTabs.set(tab.key, { sessionId: tab.sessionId, tabId: tab.tabId, url })
+    }
+    this.intentionalReset = true
+    try {
+      await this.resetAllBrowsers()
+    } finally {
+      this.intentionalReset = false
+    }
+    return true
+  }
+
+  getDoctorReport(version: string): DoctorReport {
+    const settings = this.getSettings()
+    const browser = this.detectBrowser()
+    const profileDir = this.getProfileDir()
+    let profileDirWritable = true
+    if (settings.profileMode !== 'ephemeral') {
+      try {
+        mkdirSync(profileDir, { recursive: true })
+        profileDirWritable = true
+      } catch {
+        profileDirWritable = false
+      }
+    }
+    const warnings: string[] = []
+    if (!browser.found && !settings.cdpEndpoint) {
+      warnings.push(`未检测到本机 Chrome/Edge/Chromium，可一键下载或运行：${browser.installCommand}`)
+    }
+    if (!profileDirWritable) {
+      warnings.push(`Profile 存储目录不可写：${profileDir}`)
+    }
+    return {
+      ok: warnings.length === 0,
+      version,
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      browser,
+      profileMode: settings.profileMode,
+      profileDir,
+      profileDirWritable,
+      headless: settings.headless,
+      cdpEndpoint: settings.cdpEndpoint,
+      screencastFormat: settings.screencastFormat,
+      runtime: {
+        connected: Boolean(this.browser?.isConnected() || this.externalCdpBrowser?.isConnected() || this.sharedPersistentContext || this.contexts.size > 0),
+        contexts: this.getOpenContexts().length,
+        tabs: this.tabs.size,
+        sleepingTabs: this.sleepingTabs.size,
+      },
+      warnings,
+    }
   }
 
   getProfileDir(): string {
@@ -193,29 +298,45 @@ export class BrowserSessionManager {
   }
 
   private async resetAllBrowsers(): Promise<void> {
-    for (const tab of [...this.tabs.values()]) {
-      if (tab.pendingDialog) {
-        await tab.pendingDialog.resolve(false).catch(() => undefined)
-        tab.pendingDialog = null
+    this.intentionalReset = true
+    try {
+      for (const tab of [...this.tabs.values()]) {
+        if (tab.pendingDialog) {
+          await tab.pendingDialog.resolve(false).catch(() => undefined)
+          tab.pendingDialog = null
+        }
+        await tab.screencast.dispose().catch(() => undefined)
+        if (this.managedPages.has(tab.page) && !tab.page.isClosed()) {
+          await tab.page.close().catch(() => undefined)
+        }
       }
-      await tab.screencast.dispose().catch(() => undefined)
-      if (!tab.page.isClosed()) await tab.page.close().catch(() => undefined)
-    }
-    this.tabs.clear()
-    this.activeTabBySession.clear()
+      this.tabs.clear()
+      this.activeTabBySession.clear()
 
-    if (this.sharedPersistentContext) {
-      const shared = this.sharedPersistentContext
-      this.sharedPersistentContext = null
-      await shared.close().catch(() => undefined)
-    }
-    for (const ctx of [...this.contexts.values()]) {
-      await ctx.close().catch(() => undefined)
-    }
-    this.contexts.clear()
-    if (this.browser) {
-      await this.browser.close().catch(() => undefined)
-      this.browser = null
+      if (this.externalCdpBrowser) {
+        // Disconnect from user's external Chrome/Edge without closing their browser/profile
+        const ext = this.externalCdpBrowser
+        this.externalCdpBrowser = null
+        this.sharedPersistentContext = null
+        this.contexts.clear()
+        await ext.close().catch(() => undefined)
+      }
+
+      if (this.sharedPersistentContext) {
+        const shared = this.sharedPersistentContext
+        this.sharedPersistentContext = null
+        await shared.close().catch(() => undefined)
+      }
+      for (const ctx of [...this.contexts.values()]) {
+        await ctx.close().catch(() => undefined)
+      }
+      this.contexts.clear()
+      if (this.browser) {
+        await this.browser.close().catch(() => undefined)
+        this.browser = null
+      }
+    } finally {
+      this.intentionalReset = false
     }
   }
 
@@ -223,12 +344,17 @@ export class BrowserSessionManager {
     if (
       next.executablePath !== prev.executablePath ||
       next.proxyServer !== prev.proxyServer ||
-      next.profileMode !== prev.profileMode
+      next.profileMode !== prev.profileMode ||
+      next.headless !== prev.headless ||
+      next.cdpEndpoint !== prev.cdpEndpoint
     ) {
       await this.resetAllBrowsers()
       return
     }
-    if (next.screencastQuality !== prev.screencastQuality) {
+    if (
+      next.screencastQuality !== prev.screencastQuality ||
+      next.screencastFormat !== prev.screencastFormat
+    ) {
       for (const tab of this.tabs.values()) {
         tab.screencast.scheduleRestart()
       }
@@ -246,9 +372,9 @@ export class BrowserSessionManager {
     const provisionalUa = buildRealisticUserAgent('136')
     const context = await chromium.launchPersistentContext(userDataDir, {
       executablePath: detected.executablePath,
-      headless: true,
+      headless: settings.headless,
       ...(proxy ? { proxy: { server: proxy } } : {}),
-      args: LAUNCH_ARGS,
+      args: buildChromiumLaunchArgs(),
       viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
       deviceScaleFactor: 1,
       ignoreHTTPSErrors: true,
@@ -259,6 +385,26 @@ export class BrowserSessionManager {
       },
     })
     return context
+  }
+
+  private async ensureExternalCdpContext(endpoint: string, signal?: AbortSignal): Promise<BrowserContext> {
+    throwIfAborted(signal)
+    if (this.externalCdpBrowser && this.externalCdpBrowser.isConnected()) {
+      const existing = this.externalCdpBrowser.contexts()[0]
+      if (existing) return existing
+      return this.externalCdpBrowser.newContext()
+    }
+    const browser = await raceWithSignal(chromium.connectOverCDP(endpoint), signal)
+    browser.on('disconnected', () => {
+      if (this.externalCdpBrowser === browser) {
+        this.externalCdpBrowser = null
+      }
+      if (!this.disposed && !this.intentionalReset) {
+        this.tabs.clear()
+      }
+    })
+    this.externalCdpBrowser = browser
+    return browser.contexts()[0] ?? (await browser.newContext())
   }
 
   private async ensureBrowser(signal?: AbortSignal): Promise<Browser> {
@@ -279,9 +425,9 @@ export class BrowserSessionManager {
         const proxy = settings.proxyServer.trim()
         const browser = await chromium.launch({
           executablePath: detected.executablePath,
-          headless: true,
+          headless: settings.headless,
           ...(proxy ? { proxy: { server: proxy } } : {}),
-          args: LAUNCH_ARGS,
+          args: buildChromiumLaunchArgs(),
         })
         browser.on('disconnected', () => {
           if (this.browser === browser) {
@@ -346,6 +492,10 @@ export class BrowserSessionManager {
     throwIfAborted(signal)
     if (this.disposed) {
       throw new Error('BrowserSessionManager has been disposed')
+    }
+    const cdpEndpoint = this.getSettings().cdpEndpoint.trim()
+    if (cdpEndpoint) {
+      return this.ensureExternalCdpContext(cdpEndpoint, signal)
     }
     const mode = this.getSettings().profileMode
     if (mode === 'shared') {
@@ -571,6 +721,7 @@ export class BrowserSessionManager {
       cdp,
       getViewport: () => ({ width: managed.viewport.width, height: managed.viewport.height }),
       getQuality: () => this.getSettings().screencastQuality,
+      getFormat: () => this.getSettings().screencastFormat,
       hasSubscribers: () => this.hasTabListeners(managed),
       isActive: () => managed.hud.controlMode === 'ai' || managed.navState.loading,
       onFrame: (frame) => {
@@ -582,6 +733,7 @@ export class BrowserSessionManager {
     const initialUrl = initialRawUrl && initialRawUrl !== 'about:blank' ? initialRawUrl : ''
     const diagnostics = new TabDiagnosticsCollector()
     const disposeDiagnostics = diagnostics.attach(page)
+    this.managedPages.add(page)
 
     managed = {
       key,
@@ -599,6 +751,7 @@ export class BrowserSessionManager {
       actionLog: [],
       listeners: new Set(),
       snapshotRev: 0,
+      lastActivityAt: Date.now(),
       pausedByUser: false,
       pendingDialog: null,
       cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
@@ -650,6 +803,12 @@ export class BrowserSessionManager {
         canGoBack: hist.canGoBack,
         canGoForward: hist.canGoForward,
         ...(errorOverride ? { error: errorOverride } : {}),
+      }
+      if (url && /^https?:\/\//i.test(url)) {
+        this.lastKnownUrlByTab.set(key, url)
+        if (!loadingOverride) {
+          this.bookmarksHistory?.recordVisit(url, managed.navState.title)
+        }
       }
       this.emitNavState(managed, managed.navState)
     }
@@ -810,7 +969,15 @@ export class BrowserSessionManager {
     this.tabs.set(key, managed)
     this.activeTabBySession.set(sessionId, tabId)
     await screencast.start()
-    if (initialUrl) {
+
+    // Crash / idle-sleep auto-recovery: restore last known URL when tab was previously open
+    const sleeping = this.sleepingTabs.get(key)
+    const recoverUrl = sleeping?.url || (!initialUrl ? this.lastKnownUrlByTab.get(key) : '')
+    if (sleeping) this.sleepingTabs.delete(key)
+    if (recoverUrl && /^https?:\/\//i.test(recoverUrl) && !initialUrl) {
+      this.recordAction(managed, 'system', sleeping ? '已从空闲休眠唤醒页面' : '浏览器异常重启，已自动恢复原页面', recoverUrl)
+      void this.navigate(managed, recoverUrl)
+    } else if (initialUrl) {
       await syncNavState(false).catch(() => undefined)
     }
     this.emitTabsState(sessionId)
@@ -1051,6 +1218,7 @@ export class BrowserSessionManager {
   }
 
   recordAction(tab: ManagedTab, kind: ActionLogKind, text: string, detail?: string): void {
+    tab.lastActivityAt = Date.now()
     this.actionSeq += 1
     const entry: ActionLogEntry = {
       id: `act-${this.actionSeq}`,
@@ -1396,6 +1564,8 @@ export class BrowserSessionManager {
 
   async closeTab(sessionId: string, tabId: string): Promise<void> {
     const key = `${sessionId}:${tabId}`
+    this.lastKnownUrlByTab.delete(key)
+    this.sleepingTabs.delete(key)
     const tab = this.tabs.get(key)
     if (!tab) return
     if (tab.pendingDialog) {
@@ -1448,6 +1618,10 @@ export class BrowserSessionManager {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    if (this.idleTimer !== null) {
+      clearInterval(this.idleTimer)
+      this.idleTimer = null
+    }
     await this.resetAllBrowsers()
   }
 }

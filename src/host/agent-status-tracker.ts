@@ -5,7 +5,11 @@ import type { BrowserSessionManager, ManagedTab } from './browser-session-manage
 export interface AgentLike {
   readonly id?: string
   readonly sessionId?: string
-  readonly session?: { readonly id?: string }
+  readonly parentSessionId?: string
+  readonly parentId?: string
+  readonly rootSessionId?: string
+  readonly parent?: { readonly id?: string; readonly sessionId?: string }
+  readonly session?: { readonly id?: string; readonly parentId?: string }
   followup?(message: unknown): void
 }
 
@@ -18,6 +22,17 @@ const MAX_DETAIL_CHARS = 72
 
 function resolveAgentSessionId(agent: AgentLike | undefined): string | undefined {
   return agent?.sessionId || agent?.id || agent?.session?.id
+}
+
+function resolveParentSessionId(agent: AgentLike | undefined): string | undefined {
+  return (
+    agent?.parentSessionId ||
+    agent?.parentId ||
+    agent?.rootSessionId ||
+    agent?.parent?.sessionId ||
+    agent?.parent?.id ||
+    agent?.session?.parentId
+  )
 }
 
 function cleanSnippet(raw: string): string {
@@ -49,6 +64,7 @@ function extractThinkingText(frame: unknown): { isThinking: boolean; isToolCall:
 
 export class AgentStatusTracker {
   private readonly agents = new Map<string, AgentLike>()
+  private readonly parentSessionMap = new Map<string, string>()
   private readonly thinkingBuffer = new Map<string, string>()
   private readonly lastEmitAt = new Map<string, number>()
 
@@ -58,11 +74,37 @@ export class AgentStatusTracker {
     this.manager = manager
   }
 
-  registerAgentFromExec(sessionId: string, agent: unknown): void {
+  recordParentLink(childSessionId: string, parentSessionId: string): void {
+    const child = childSessionId.trim()
+    const parent = parentSessionId.trim()
+    if (!child || !parent || child === parent) return
+    this.parentSessionMap.set(child, parent)
+  }
+
+  resolveRootSessionId(sessionId: string): string {
+    let cur = sessionId
+    const visited = new Set<string>([cur])
+    for (let i = 0; i < 12; i += 1) {
+      const parent = this.parentSessionMap.get(cur)
+      if (!parent || visited.has(parent)) break
+      visited.add(parent)
+      cur = parent
+    }
+    return cur
+  }
+
+  registerAgentFromExec(sessionId: string, agent: unknown, parentHint?: string): void {
+    if (parentHint) {
+      this.recordParentLink(sessionId, parentHint)
+    }
     if (!agent || typeof agent !== 'object') return
     const a = agent as AgentLike
     if (!this.agents.has(sessionId)) {
       this.agents.set(sessionId, a)
+    }
+    const parent = resolveParentSessionId(a)
+    if (parent) {
+      this.recordParentLink(sessionId, parent)
     }
   }
 
@@ -87,6 +129,8 @@ export class AgentStatusTracker {
       const sid = resolveAgentSessionId(payload?.agent)
       if (sid && payload?.agent) {
         this.agents.set(sid, payload.agent)
+        const parent = resolveParentSessionId(payload.agent)
+        if (parent) this.recordParentLink(sid, parent)
       }
     })
 
@@ -186,6 +230,7 @@ export class AgentStatusTracker {
         }
       }
       this.agents.clear()
+      this.parentSessionMap.clear()
       this.thinkingBuffer.clear()
       this.lastEmitAt.clear()
     }

@@ -7,17 +7,29 @@ import {
   DEFAULT_PILOT_SETTINGS,
   type PilotBrowserSettings,
   type ProfileMode,
+  type ScreencastFormat,
   type SearchEngineId,
   type ViewportMode,
 } from '../shared/protocol.ts'
 
 const VALID_SEARCH_ENGINES = new Set<SearchEngineId>(['bing', 'google', 'baidu', 'duckduckgo'])
-const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive'])
+const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive', 'mobile', 'tablet'])
 const VALID_PROFILE_MODES = new Set<ProfileMode>(['shared', 'session', 'ephemeral'])
+const VALID_SCREENCAST_FORMATS = new Set<ScreencastFormat>(['webp', 'jpeg'])
 
 export function defaultSettingsFilePath(): string {
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   return join(dshHome, 'pilot-browser', 'settings.json')
+}
+
+export function defaultBookmarksFilePath(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'bookmarks.json')
+}
+
+export function defaultHistoryFilePath(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'history.json')
 }
 
 export function defaultProfileRootDir(): string {
@@ -75,19 +87,35 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       ? (obj.profileMode as ProfileMode)
       : base.profileMode
 
+  const screencastFormat =
+    typeof obj.screencastFormat === 'string' && VALID_SCREENCAST_FORMATS.has(obj.screencastFormat as ScreencastFormat)
+      ? (obj.screencastFormat as ScreencastFormat)
+      : base.screencastFormat
+
   const qualityRaw = typeof obj.screencastQuality === 'number' ? obj.screencastQuality : base.screencastQuality
   const screencastQuality = Number.isFinite(qualityRaw)
     ? Math.max(50, Math.min(95, Math.round(qualityRaw)))
     : base.screencastQuality
+
+  const sleepRaw = typeof obj.idleSleepMinutes === 'number' ? obj.idleSleepMinutes : base.idleSleepMinutes
+  const idleSleepMinutes = Number.isFinite(sleepRaw)
+    ? Math.max(0, Math.min(240, Math.round(sleepRaw)))
+    : base.idleSleepMinutes
 
   return {
     homepage: obj.homepage !== undefined ? sanitizeHomepage(obj.homepage, base.homepage) : base.homepage,
     searchEngine,
     viewportMode,
     profileMode,
+    screencastFormat,
     executablePath: typeof obj.executablePath === 'string' ? obj.executablePath.trim() : base.executablePath,
     proxyServer: typeof obj.proxyServer === 'string' ? obj.proxyServer.trim() : base.proxyServer,
     screencastQuality,
+    headless: typeof obj.headless === 'boolean' ? obj.headless : base.headless,
+    cdpEndpoint: typeof obj.cdpEndpoint === 'string' ? obj.cdpEndpoint.trim() : base.cdpEndpoint,
+    idleSleepMinutes,
+    subagentInheritance:
+      typeof obj.subagentInheritance === 'boolean' ? obj.subagentInheritance : base.subagentInheritance,
     showVirtualCursor:
       typeof obj.showVirtualCursor === 'boolean' ? obj.showVirtualCursor : base.showVirtualCursor,
     showStatusHud:

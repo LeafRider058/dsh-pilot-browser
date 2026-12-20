@@ -5,7 +5,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { apply } from '../lib/index.js'
-import { COOKIES_PATH, decodeScreencastFrame, SETTINGS_PATH, STATUS_PATH, WS_PATH } from '../src/shared/protocol.ts'
+import {
+  BOOKMARKS_PATH,
+  COOKIES_PATH,
+  decodeScreencastFrame,
+  DOCTOR_PATH,
+  FRAME_FORMAT_JPEG,
+  FRAME_FORMAT_WEBP,
+  HISTORY_PATH,
+  SETTINGS_PATH,
+  STATUS_PATH,
+  WS_PATH,
+} from '../src/shared/protocol.ts'
 
 const tempDshHome = mkdtempSync(join(tmpdir(), 'dpb-smoke-browser-'))
 process.env.DSH_HOME = tempDshHome
@@ -142,7 +153,13 @@ try {
   assert.equal(statusRes.status, 200)
   const statusJson = await statusRes.json()
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
-  assert.equal(statusJson.version, '0.3.0', 'expected status version to match package.json via __DPB_VERSION__')
+  assert.equal(statusJson.version, '0.4.0', 'expected status version to match package.json via __DPB_VERSION__')
+
+  const docRes = await fetch(`${origin}${DOCTOR_PATH}`)
+  assert.equal(docRes.status, 200)
+  const docJson = await docRes.json()
+  assert.equal(docJson.ok, true, 'expected doctor report ok=true')
+  assert.equal(docJson.profileDirWritable, true)
   console.log(`[smoke] detected browser: ${statusJson.browser.source} (${statusJson.browser.executablePath})`)
 
   // 1b. Check GET & PUT /api/dsh-pilot-browser/settings
@@ -163,6 +180,9 @@ try {
   let lastDialog = null
   let lastInspect = null
   let lastCapture = null
+  let lastFind = null
+  let lastCtxInfo = null
+  let lastClipboard = null
   const frames = []
 
   ws.on('message', (data, isBinary) => {
@@ -184,6 +204,9 @@ try {
     if (msg.type === 'dialog_state') lastDialog = msg.dialog
     if (msg.type === 'inspect_result') lastInspect = msg
     if (msg.type === 'capture_result') lastCapture = msg
+    if (msg.type === 'find_result') lastFind = msg
+    if (msg.type === 'context_menu_info') lastCtxInfo = msg.info
+    if (msg.type === 'clipboard_text') lastClipboard = msg.text
   })
 
   await new Promise((resolve, reject) => {
@@ -208,10 +231,18 @@ try {
   await waitFor(() => lastNav?.title === 'Smoke Page 1' && lastNav?.loading === false, 15_000, 'page1 load')
   await waitFor(() => frames.length > 0, 15_000, 'first screencast JPEG frame')
 
-  // Verify valid JPEG SOI (0xFF 0xD8)
-  assert.equal(frames[0].payload[0], 0xff)
-  assert.equal(frames[0].payload[1], 0xd8)
-  console.log(`[smoke] received ${frames.length} JPEG frame(s), first=${frames[0].payload.byteLength}B`)
+  // Verify valid WebP (RIFF) or fallback JPEG (FF D8) frame header
+  assert.ok(
+    frames[0].format === FRAME_FORMAT_WEBP || frames[0].format === FRAME_FORMAT_JPEG,
+    `unexpected frame format: ${frames[0].format}`,
+  )
+  if (frames[0].format === FRAME_FORMAT_WEBP) {
+    assert.equal(Buffer.from(frames[0].payload.subarray(0, 4)).toString('ascii'), 'RIFF')
+  } else {
+    assert.equal(frames[0].payload[0], 0xff)
+    assert.equal(frames[0].payload[1], 0xd8)
+  }
+  console.log(`[smoke] received ${frames.length} frame(s) (format=${frames[0].format === FRAME_FORMAT_WEBP ? 'webp' : 'jpeg'}), first=${frames[0].payload.byteLength}B`)
 
   // 4. Click button at (100, 60) -> Count:1
   ws.send(JSON.stringify({ type: 'mouse', action: 'down', x: 100, y: 60, button: 'left', clickCount: 1 }))
@@ -291,8 +322,43 @@ try {
   await waitFor(() => Boolean(lastCapture?.screenshotPath), 10_000, 'capture_to_chat result')
   assert.ok(existsSync(lastCapture.screenshotPath), 'expected capture_to_chat screenshot on disk')
 
+  // 10. v0.4: bookmarks & history API, find_in_page, context_menu_query, copy_selection
+  const bmAdd = await fetch(`${origin}${BOOKMARKS_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: `${origin}/page1`, title: 'Smoke BM' }),
+  })
+  assert.equal(bmAdd.status, 200)
+  const bmList = await (await fetch(`${origin}${BOOKMARKS_PATH}`)).json()
+  assert.equal(bmList.bookmarks.length, 1)
+  const bmDel = await fetch(`${origin}${BOOKMARKS_PATH}`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: bmList.bookmarks[0].id }),
+  })
+  assert.equal(bmDel.status, 200)
+
+  const histRes = await (await fetch(`${origin}${HISTORY_PATH}`)).json()
+  assert.ok(histRes.history.length >= 1, 'expected auto-recorded history entries')
+  await fetch(`${origin}${HISTORY_PATH}`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ all: true }),
+  })
+
+  ws.send(JSON.stringify({ type: 'find_in_page', query: 'Click Me', direction: 'next' }))
+  await waitFor(() => (lastFind?.total ?? 0) >= 1, 10_000, 'find_in_page match')
+  ws.send(JSON.stringify({ type: 'find_clear' }))
+  await waitFor(() => lastFind?.total === 0, 10_000, 'find_clear')
+
+  ws.send(JSON.stringify({ type: 'context_menu_query', x: 60, y: 178 }))
+  await waitFor(() => Boolean(lastCtxInfo?.linkUrl?.endsWith('/page2')), 10_000, 'context_menu_query linkUrl')
+
+  ws.send(JSON.stringify({ type: 'copy_selection' }))
+  await waitFor(() => lastClipboard !== null, 10_000, 'copy_selection response')
+
   ws.close()
-  console.log('[smoke] ALL CHECKS PASSED: auth, cookies, tabstrip, popup opener, dialogs, picker, capture, screencast, IME, back/forward')
+  console.log('[smoke] ALL v0.4 CHECKS PASSED: doctor, webp, bookmarks, history, find, ctxmenu, copy, auth, cookies, tabstrip, popup, dialogs, picker, capture, IME')
 } finally {
   for (const cleanup of effectCleanups) {
     await cleanup()

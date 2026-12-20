@@ -7,6 +7,7 @@ import {
   type BrowserDetectResult,
   type BrowserInstallState,
   type ClientMessage,
+  type ContextMenuTargetInfo,
   type CursorEventPayload,
   type DecodedScreencastFrame,
   type ElementBBox,
@@ -37,6 +38,9 @@ export interface WsClientCallbacks {
   readonly onDialogState?: (dialog: PendingDialogInfo | null) => void
   readonly onInspectResult?: (msg: Extract<HostMessage, { type: 'inspect_result' }>) => void
   readonly onCaptureResult?: (msg: Extract<HostMessage, { type: 'capture_result' }>) => void
+  readonly onClipboardText?: (text: string) => void
+  readonly onFindResult?: (msg: Extract<HostMessage, { type: 'find_result' }>) => void
+  readonly onContextMenuInfo?: (info: ContextMenuTargetInfo) => void
   readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
   readonly onSettingsUpdated?: (settings: PilotBrowserSettings) => void
   readonly onHostError: (message: string) => void
@@ -113,6 +117,9 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'dialog_state') this.cb.onDialogState?.(msg.dialog)
           else if (msg.type === 'inspect_result') this.cb.onInspectResult?.(msg)
           else if (msg.type === 'capture_result') this.cb.onCaptureResult?.(msg)
+          else if (msg.type === 'clipboard_text') this.cb.onClipboardText?.(msg.text)
+          else if (msg.type === 'find_result') this.cb.onFindResult?.(msg)
+          else if (msg.type === 'context_menu_info') this.cb.onContextMenuInfo?.(msg.info)
           else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
           else if (msg.type === 'settings_updated') this.cb.onSettingsUpdated?.(msg.settings)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
@@ -280,6 +287,22 @@ export class PilotBrowserWsClient {
 
   captureToChat(bbox?: ElementBBox): void {
     this.send({ type: 'capture_to_chat', ...(bbox ? { bbox } : {}) })
+  }
+
+  copySelection(): void {
+    this.send({ type: 'copy_selection' })
+  }
+
+  findInPage(query: string, direction?: 'next' | 'prev'): void {
+    this.send({ type: 'find_in_page', query, ...(direction ? { direction } : {}) })
+  }
+
+  findClear(): void {
+    this.send({ type: 'find_clear' })
+  }
+
+  queryContextMenu(x: number, y: number): void {
+    this.send({ type: 'context_menu_query', x, y })
   }
 
   dispose(): void {

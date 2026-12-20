@@ -1,6 +1,6 @@
 # dsh-pilot-browser
 
-> ![Version](https://img.shields.io/badge/version-v0.3.0-brightgreen)
+> ![Version](https://img.shields.io/badge/version-v0.4.0-brightgreen)
 > ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 > ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1%20(0.3.0--rc.4)-purple)
 > ![Node.js](https://img.shields.io/badge/node-%3E%3D22-blue)

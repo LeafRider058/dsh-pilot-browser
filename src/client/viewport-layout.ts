@@ -31,6 +31,13 @@ export function computeRemoteViewport(
       : { width: 800, height: 720, dpr: safeDpr }
   }
 
+  if (mode === 'mobile') {
+    return { width: 390, height: 844, dpr: Math.min(2, safeDpr) }
+  }
+  if (mode === 'tablet') {
+    return { width: 820, height: 1180, dpr: Math.min(2, safeDpr) }
+  }
+
   const cw = Math.round(containerW)
   const ch = Math.round(containerH)
 

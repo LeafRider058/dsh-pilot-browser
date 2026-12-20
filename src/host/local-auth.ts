@@ -91,6 +91,27 @@ export function validateExecutablePath(
   return { ok: true, path: trimmed }
 }
 
+/** Validate an optional external CDP endpoint — restricted to loopback hosts to prevent SSRF. */
+export function validateCdpEndpoint(
+  raw: string,
+): { readonly ok: true; readonly endpoint: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: true, endpoint: '' }
+  try {
+    const parsed = new URL(trimmed)
+    const protocol = parsed.protocol.toLowerCase()
+    if (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'ws:' && protocol !== 'wss:') {
+      return { ok: false, reason: 'CDP 地址仅支持 http/https/ws/wss 协议' }
+    }
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return { ok: false, reason: '出于安全考虑，CDP 附着地址仅允许本机回环地址（127.0.0.1 / localhost / ::1）' }
+    }
+    return { ok: true, endpoint: parsed.toString() }
+  } catch {
+    return { ok: false, reason: `无效的 CDP 地址：${trimmed}` }
+  }
+}
+
 export function checkLocalAccess(
   req: IncomingMessage,
   extraOrigins: ReadonlySet<string> = new Set(),

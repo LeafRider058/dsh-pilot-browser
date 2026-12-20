@@ -496,6 +496,196 @@ const CSS_TEXT = `
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
+.dpb-star-btn[data-active="true"] {
+  color: #fbbf24;
+}
+
+.dpb-findbar {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+  background: var(--dsw-alias-bg-layer-1, rgba(22, 26, 35, 0.94));
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+}
+
+.dpb-find-input {
+  width: 150px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.28));
+  background: var(--dsh-bg-input, rgba(0, 0, 0, 0.25));
+  color: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.dpb-find-count {
+  min-width: 34px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #94a3b8);
+  font-variant-numeric: tabular-nums;
+}
+
+.dpb-find-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.dpb-find-btn:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.18);
+}
+
+.dpb-find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.dpb-ctx-menu {
+  position: absolute;
+  z-index: 25;
+  min-width: 176px;
+  padding: 5px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+  background: var(--dsw-alias-bg-layer-1, #1a1e28);
+  color: var(--dsw-alias-label-primary, #f1f5f9);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dpb-ctx-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.dpb-ctx-item:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.18);
+}
+
+.dpb-ctx-item:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.dpb-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+}
+
+.dpb-bh-popover {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 18;
+  width: min(310px, calc(100% - 16px));
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+  background: var(--dsw-alias-bg-layer-1, #1a1e28);
+  color: var(--dsw-alias-label-primary, #f1f5f9);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+}
+
+.dpb-bh-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
+}
+
+.dpb-bh-tab {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #94a3b8);
+  font-size: 11.5px;
+  padding: 4px 8px 6px;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.dpb-bh-tab[data-active="true"] {
+  color: var(--dsw-alias-label-primary, #f8fafc);
+  border-bottom-color: #38bdf8;
+  font-weight: 500;
+}
+
+.dpb-bh-clear {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: #f87171;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.dpb-bh-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dpb-bh-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.dpb-bh-row:hover {
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.dpb-doctor-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #94a3b8);
+}
+
+.dpb-doctor-warn {
+  color: #f59e0b;
+}
+
 .dpb-toolbar {
   display: flex;
   align-items: center;

@@ -13,16 +13,36 @@ import {
   type SyntheticEvent,
   type WheelEvent,
 } from 'react'
-import { INSTALL_BROWSER_PATH, type PickedElementInfo, type ViewportMode } from '../../shared/protocol.ts'
+import {
+  BOOKMARKS_PATH,
+  HISTORY_PATH,
+  INSTALL_BROWSER_PATH,
+  type BookmarkEntry,
+  type ContextMenuTargetInfo,
+  type HistoryEntry,
+  type PickedElementInfo,
+  type ViewportMode,
+} from '../../shared/protocol.ts'
 import { formatPickedElementForChat, formatScreenshotForChat, insertIntoChatComposer } from '../composer-bridge.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
 import { computeFittedStageSize, computeRemoteViewport } from '../viewport-layout.ts'
 import { PilotBrowserWsClient } from '../ws-client.ts'
+import { BookmarksHistoryPopover } from './BookmarksHistoryPopover.tsx'
+import { ContextMenu } from './ContextMenu.tsx'
+import { FindBar } from './FindBar.tsx'
 import { StatusHudBar } from './StatusHudBar.tsx'
 import { TabStrip } from './TabStrip.tsx'
 import { VirtualCursorOverlay, type VirtualCursorHandle } from './VirtualCursorOverlay.tsx'
+
+const VIEWPORT_CYCLE: readonly ViewportMode[] = ['desktop', 'responsive', 'mobile', 'tablet']
+const VIEWPORT_LABELS: Readonly<Record<ViewportMode, string>> = {
+  desktop: '桌面',
+  responsive: '1:1',
+  mobile: '手机',
+  tablet: '平板',
+}
 
 export interface TabInfoLike {
   readonly tab: {
@@ -66,6 +86,14 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const [hoverPick, setHoverPick] = useState<PickedElementInfo | null>(null)
   const [selectedPick, setSelectedPick] = useState<{ readonly element: PickedElementInfo; readonly screenshotPath?: string } | null>(null)
   const [pickNote, setPickNote] = useState('')
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findMeta, setFindMeta] = useState<{ activeIndex: number; total: number }>({ activeIndex: 0, total: 0 })
+  const [ctxMenu, setCtxMenu] = useState<{ readonly x: number; readonly y: number; readonly info: ContextMenuTargetInfo } | null>(null)
+  const [bookmarks, setBookmarks] = useState<readonly BookmarkEntry[]>([])
+  const [history, setHistory] = useState<readonly HistoryEntry[]>([])
+  const [bhOpen, setBhOpen] = useState(false)
+  const pendingCtxPosRef = useRef<{ x: number; y: number } | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pickModeRef = useRef(false)
   pickModeRef.current = pickMode
@@ -233,6 +261,22 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
                 : '截图已保存至本地',
           )
         })
+      },
+      onClipboardText: (text) => {
+        if (!text) return
+        void navigator.clipboard?.writeText?.(text).then(
+          () => showToast('已复制选中内容到剪贴板', 1600),
+          () => showToast('剪贴板写入受限', 1800),
+        )
+      },
+      onFindResult: (msg) => {
+        setFindMeta({ activeIndex: msg.activeIndex, total: msg.total })
+      },
+      onContextMenuInfo: (info) => {
+        const pos = pendingCtxPosRef.current
+        if (!pos) return
+        pendingCtxPosRef.current = null
+        setCtxMenu({ x: pos.x, y: pos.y, info })
       },
       onBrowserInstallState: (installState, browser) => {
         updateTabSnapshot(tab.id, (prev) => ({
@@ -441,10 +485,42 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     })
   }
 
+  const loadBookmarks = (): void => {
+    void fetch(resolveHttpUrl(BOOKMARKS_PATH), { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { bookmarks?: BookmarkEntry[] } | null) => {
+        if (d && Array.isArray(d.bookmarks)) setBookmarks(d.bookmarks)
+      })
+      .catch(() => undefined)
+  }
+
+  const loadHistory = (): void => {
+    void fetch(resolveHttpUrl(HISTORY_PATH), { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { history?: HistoryEntry[] } | null) => {
+        if (d && Array.isArray(d.history)) setHistory(d.history)
+      })
+      .catch(() => undefined)
+  }
+
+  useEffect(() => {
+    loadBookmarks()
+  }, [])
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (composingRef.current || e.nativeEvent.isComposing) return
     if (e.key === 'Escape' && isAiWorking) return
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault()
+      wsRef.current?.copySelection()
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault()
+      setFindOpen(true)
+      return
+    }
     if (e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') return
     e.preventDefault()
     const mods = eventModifiers(e)
@@ -605,17 +681,64 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
           <button
             type="button"
-            className="dpb-vp-btn"
-            data-active={viewportMode === 'desktop' ? 'true' : 'false'}
-            title={
-              viewportMode === 'desktop'
-                ? '当前：桌面缩放适配（1366px 完整视口），点击切换为 1:1 响应式'
-                : '当前：1:1 响应式视口，点击切换为桌面缩放适配'
-            }
-            aria-label="切换视口适配模式"
-            onClick={() => setViewportModeOverride(viewportMode === 'desktop' ? 'responsive' : 'desktop')}
+            className="dpb-btn dpb-star-btn"
+            data-active={hasUrl && bookmarks.some((b) => b.url === navState.url) ? 'true' : 'false'}
+            title={hasUrl && bookmarks.some((b) => b.url === navState.url) ? '取消收藏' : '收藏当前页面'}
+            aria-label="收藏当前页面"
+            disabled={!hasUrl}
+            onClick={() => {
+              const curUrl = navState.url
+              if (!curUrl) return
+              const isBookmarked = bookmarks.some((b) => b.url === curUrl)
+              void fetch(resolveHttpUrl(BOOKMARKS_PATH), {
+                method: isBookmarked ? 'DELETE' : 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ url: curUrl, title: navState.title || curUrl }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d: { bookmarks?: BookmarkEntry[] } | null) => {
+                  if (d && Array.isArray(d.bookmarks)) setBookmarks(d.bookmarks)
+                  showToast(isBookmarked ? '已取消收藏' : '已添加到书签', 1600)
+                })
+                .catch(() => undefined)
+            }}
           >
-            {viewportMode === 'desktop' ? '桌面' : '1:1'}
+            {hasUrl && bookmarks.some((b) => b.url === navState.url) ? '★' : '☆'}
+          </button>
+
+          <button
+            type="button"
+            className="dpb-btn dpb-picker-btn"
+            data-active={bhOpen ? 'true' : 'false'}
+            title="书签与历史记录"
+            aria-label="书签与历史记录"
+            onClick={() => {
+              const next = !bhOpen
+              setBhOpen(next)
+              if (next) {
+                loadBookmarks()
+                loadHistory()
+              }
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M3 3h10v10.5L8 10.5 3 13.5V3z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="dpb-vp-btn"
+            data-active={viewportMode !== 'responsive' ? 'true' : 'false'}
+            title="点击切换视口预设：桌面 (1366) / 1:1 / 手机 (390) / 平板 (820)"
+            aria-label="切换视口适配模式"
+            onClick={() => {
+              const idx = VIEWPORT_CYCLE.indexOf(viewportMode)
+              const next = VIEWPORT_CYCLE[(idx + 1) % VIEWPORT_CYCLE.length]
+              setViewportModeOverride(next)
+            }}
+          >
+            {VIEWPORT_LABELS[viewportMode] ?? '桌面'}
           </button>
 
           <button
@@ -690,7 +813,15 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}
             onWheel={handleWheel}
-            onContextMenu={(e) => e.preventDefault()}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              const wrapRect = wrapRef.current?.getBoundingClientRect()
+              const px = Math.min(Math.max(8, e.clientX - (wrapRect?.left ?? 0)), Math.max(8, (wrapRect?.width ?? 220) - 200))
+              const py = Math.min(Math.max(8, e.clientY - (wrapRect?.top ?? 0)), Math.max(8, (wrapRect?.height ?? 240) - 220))
+              pendingCtxPosRef.current = { x: px, y: py }
+              const { x, y } = toRemoteCoords(e)
+              wsRef.current?.queryContextMenu(x, y)
+            }}
           />
 
           {settings.showVirtualCursor && (
@@ -801,6 +932,90 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
               <code>{browser.installCommand}</code>
             </p>
           </div>
+        )}
+
+        {findOpen && (
+          <FindBar
+            query={findQuery}
+            activeIndex={findMeta.activeIndex}
+            total={findMeta.total}
+            onQueryChange={(q) => {
+              setFindQuery(q)
+              if (q.trim()) wsRef.current?.findInPage(q, 'next')
+              else {
+                setFindMeta({ activeIndex: 0, total: 0 })
+                wsRef.current?.findClear()
+              }
+            }}
+            onNext={() => wsRef.current?.findInPage(findQuery, 'next')}
+            onPrev={() => wsRef.current?.findInPage(findQuery, 'prev')}
+            onClose={() => {
+              setFindOpen(false)
+              setFindQuery('')
+              setFindMeta({ activeIndex: 0, total: 0 })
+              wsRef.current?.findClear()
+            }}
+          />
+        )}
+
+        {bhOpen && (
+          <BookmarksHistoryPopover
+            bookmarks={bookmarks}
+            history={history}
+            onNavigate={(url) => wsRef.current?.navigate(url)}
+            onOpenNewTab={(url) => wsRef.current?.newTab(url)}
+            onRemoveBookmark={(id) => {
+              void fetch(resolveHttpUrl(BOOKMARKS_PATH), {
+                method: 'DELETE',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ id }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d: { bookmarks?: BookmarkEntry[] } | null) => {
+                  if (d && Array.isArray(d.bookmarks)) setBookmarks(d.bookmarks)
+                })
+                .catch(() => undefined)
+            }}
+            onRemoveHistory={(id) => {
+              void fetch(resolveHttpUrl(HISTORY_PATH), {
+                method: 'DELETE',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(id ? { id } : { all: true }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d: { history?: HistoryEntry[] } | null) => {
+                  if (d && Array.isArray(d.history)) setHistory(d.history)
+                })
+                .catch(() => undefined)
+            }}
+            onClose={() => setBhOpen(false)}
+          />
+        )}
+
+        {ctxMenu && (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            info={ctxMenu.info}
+            canGoBack={navState.canGoBack}
+            canGoForward={navState.canGoForward}
+            onClose={() => setCtxMenu(null)}
+            onCopyText={(text) => {
+              void navigator.clipboard?.writeText?.(text).then(
+                () => showToast('已复制到剪贴板', 1600),
+                () => undefined,
+              )
+            }}
+            onOpenLinkNewTab={(url) => wsRef.current?.newTab(url)}
+            onGoBack={() => wsRef.current?.goBack()}
+            onGoForward={() => wsRef.current?.goForward()}
+            onReload={() => wsRef.current?.reload()}
+            onPickElement={() => {
+              setPickMode(true)
+              setHoverPick(null)
+            }}
+            onCaptureToChat={() => wsRef.current?.captureToChat()}
+          />
         )}
 
         {autoTakeoverToast && (

@@ -22,7 +22,9 @@ import { dispatchKeyEvent } from '../src/host/input-bridge.ts'
 import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
-import { checkLocalAccess, checkRouteAccess, validateExecutablePath } from '../src/host/local-auth.ts'
+import { checkLocalAccess, checkRouteAccess, validateCdpEndpoint, validateExecutablePath } from '../src/host/local-auth.ts'
+import { buildChromiumLaunchArgs } from '../src/host/browser-session-manager.ts'
+import { BookmarksHistoryStore } from '../src/host/bookmarks-history-store.ts'
 import { classifyInterstitialSignals } from '../src/host/interstitial-detect.ts'
 import { SettingsStore } from '../src/host/settings-store.ts'
 import { abortReasonOf, raceWithSignal } from '../src/host/abort-utils.ts'
@@ -558,12 +560,21 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(store.get().viewportMode, 'desktop')
     assert.equal(store.get().profileMode, 'shared')
     assert.equal(store.get().progressiveTools, false)
+    assert.equal(store.get().screencastFormat, 'webp')
+    assert.equal(store.get().headless, true)
+    assert.equal(store.get().idleSleepMinutes, 15)
+    assert.equal(store.get().subagentInheritance, true)
     const updated = store.update({
       homepage: 'github.com',
       searchEngine: 'google',
       viewportMode: 'responsive',
       profileMode: 'session',
+      screencastFormat: 'jpeg',
       screencastQuality: 120,
+      headless: false,
+      cdpEndpoint: 'http://127.0.0.1:9222',
+      idleSleepMinutes: 999,
+      subagentInheritance: false,
       showVirtualCursor: false,
       progressiveTools: true,
     })
@@ -571,7 +582,12 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(updated.searchEngine, 'google')
     assert.equal(updated.viewportMode, 'responsive')
     assert.equal(updated.profileMode, 'session')
+    assert.equal(updated.screencastFormat, 'jpeg')
     assert.equal(updated.screencastQuality, 95)
+    assert.equal(updated.headless, false)
+    assert.equal(updated.cdpEndpoint, 'http://127.0.0.1:9222')
+    assert.equal(updated.idleSleepMinutes, 240)
+    assert.equal(updated.subagentInheritance, false)
     assert.equal(updated.showVirtualCursor, false)
     assert.equal(updated.progressiveTools, true)
 
@@ -579,13 +595,20 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(reloaded.get().homepage, 'https://github.com/')
     assert.equal(reloaded.get().viewportMode, 'responsive')
     assert.equal(reloaded.get().profileMode, 'session')
+    assert.equal(reloaded.get().screencastFormat, 'jpeg')
     assert.equal(reloaded.get().screencastQuality, 95)
+    assert.equal(reloaded.get().headless, false)
+    assert.equal(reloaded.get().idleSleepMinutes, 240)
     assert.equal(reloaded.get().progressiveTools, true)
 
     const reset = reloaded.reset()
     assert.equal(reset.homepage, 'https://www.bing.com/')
     assert.equal(reset.viewportMode, 'desktop')
     assert.equal(reset.profileMode, 'shared')
+    assert.equal(reset.screencastFormat, 'webp')
+    assert.equal(reset.headless, true)
+    assert.equal(reset.idleSleepMinutes, 15)
+    assert.equal(reset.subagentInheritance, true)
     assert.equal(reset.showVirtualCursor, true)
     assert.equal(reset.progressiveTools, false)
   } finally {
@@ -611,6 +634,80 @@ test('computeRemoteViewport and computeFittedStageSize adapt narrow sidebars wit
   // Responsive mode 420x600 -> 1:1 420x600
   const vpResp = computeRemoteViewport(420, 600, 1, 'responsive')
   assert.deepEqual(vpResp, { width: 420, height: 600, dpr: 1 })
+
+  // Mobile & tablet presets
+  assert.deepEqual(computeRemoteViewport(420, 600, 2, 'mobile'), { width: 390, height: 844, dpr: 2 })
+  assert.deepEqual(computeRemoteViewport(420, 600, 1, 'tablet'), { width: 820, height: 1180, dpr: 1 })
+})
+
+test('validateCdpEndpoint allows loopback only and rejects foreign hosts/schemes', () => {
+  assert.deepEqual(validateCdpEndpoint(''), { ok: true, endpoint: '' })
+  assert.equal(validateCdpEndpoint('http://127.0.0.1:9222').ok, true)
+  assert.equal(validateCdpEndpoint('ws://localhost:9222/devtools/browser/abc').ok, true)
+  assert.equal(validateCdpEndpoint('http://[::1]:9222').ok, true)
+  assert.equal(validateCdpEndpoint('http://evil.example:9222').ok, false)
+  assert.equal(validateCdpEndpoint('file:///etc/passwd').ok, false)
+})
+
+test('buildChromiumLaunchArgs adds --no-sandbox only on Linux root/container', () => {
+  const winArgs = buildChromiumLaunchArgs({ platform: 'win32', isRoot: true, inContainer: true })
+  assert.ok(!winArgs.includes('--no-sandbox'))
+  assert.ok(winArgs.includes('--autoplay-policy=document-user-activation-required'))
+
+  const linuxUser = buildChromiumLaunchArgs({ platform: 'linux', isRoot: false, inContainer: false })
+  assert.ok(!linuxUser.includes('--no-sandbox'))
+
+  const linuxRoot = buildChromiumLaunchArgs({ platform: 'linux', isRoot: true, inContainer: false })
+  assert.ok(linuxRoot.includes('--no-sandbox'))
+  assert.ok(linuxRoot.includes('--disable-setuid-sandbox'))
+})
+
+test('BookmarksHistoryStore persists bookmarks and history with deduplication and search', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dpb-bh-'))
+  try {
+    const bmPath = join(dir, 'bookmarks.json')
+    const hiPath = join(dir, 'history.json')
+    const store = new BookmarksHistoryStore(bmPath, hiPath)
+
+    const b1 = store.addBookmark('https://github.com', 'GitHub')
+    store.addBookmark('https://github.com', 'GitHub Home')
+    assert.equal(store.listBookmarks().length, 1)
+    assert.equal(store.listBookmarks()[0].title, 'GitHub Home')
+
+    store.recordVisit('https://example.com/docs', 'Docs')
+    store.recordVisit('https://example.com/docs', 'Docs v2')
+    store.recordVisit('about:blank', 'Blank')
+    assert.equal(store.listHistory().length, 1)
+    assert.equal(store.listHistory()[0].visits, 2)
+    assert.equal(store.listHistory('docs').length, 1)
+    assert.equal(store.listHistory('nonexistent').length, 0)
+
+    const reloaded = new BookmarksHistoryStore(bmPath, hiPath)
+    assert.equal(reloaded.listBookmarks().length, 1)
+    assert.equal(reloaded.listHistory().length, 1)
+
+    assert.equal(reloaded.removeBookmark(b1.id), true)
+    assert.equal(reloaded.listBookmarks().length, 0)
+    assert.equal(reloaded.removeHistory(), 1)
+    assert.equal(reloaded.listHistory().length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('AgentStatusTracker.resolveRootSessionId walks parent-child chains with cycle guard', () => {
+  const tracker = new AgentStatusTracker({})
+  tracker.recordParentLink('child-1', 'root-session')
+  tracker.recordParentLink('grandchild-1', 'child-1')
+  assert.equal(tracker.resolveRootSessionId('grandchild-1'), 'root-session')
+  assert.equal(tracker.resolveRootSessionId('child-1'), 'root-session')
+  assert.equal(tracker.resolveRootSessionId('standalone'), 'standalone')
+
+  // Cycle guard
+  tracker.recordParentLink('a', 'b')
+  tracker.recordParentLink('b', 'a')
+  const resolved = tracker.resolveRootSessionId('a')
+  assert.ok(resolved === 'a' || resolved === 'b')
 })
 
 test('unwrapRedirectUrl & isRedirectTrampolineUrl decode Bing ck/a links and detect trampolines', () => {
@@ -710,16 +807,21 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
   for (const h of handlers) {
     const isCheckbox = h.props.type === 'checkbox'
     const isRange = h.props.type === 'range'
+    const isNumber = h.props.type === 'number'
     const isSelect = h.type === 'select'
     const nextVal = isRange
       ? '90'
-      : isSelect
-        ? (h.props.value === 'desktop'
-            ? 'responsive'
-            : h.props.value === 'shared'
-              ? 'session'
-              : 'baidu')
-        : 'https://example.org'
+      : isNumber
+        ? '30'
+        : isSelect
+          ? (h.props.value === 'desktop'
+              ? 'responsive'
+              : h.props.value === 'shared'
+                ? 'session'
+                : h.props.value === 'webp'
+                  ? 'jpeg'
+                  : 'baidu')
+          : 'https://example.org'
     const ev = {
       currentTarget: isCheckbox ? { checked: false } : { value: nextVal },
     }
@@ -740,11 +842,15 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
   assert.equal(settingsState.searchEngine, 'baidu')
   assert.equal(settingsState.viewportMode, 'responsive')
   assert.equal(settingsState.profileMode, 'session')
+  assert.equal(settingsState.screencastFormat, 'jpeg')
+  assert.equal(settingsState.idleSleepMinutes, 30)
   assert.equal(settingsState.screencastQuality, 90)
   assert.equal(settingsState.showVirtualCursor, false)
   assert.equal(settingsState.showStatusHud, false)
   assert.equal(settingsState.autoRevealSidebar, false)
   assert.equal(settingsState.progressiveTools, false)
+  assert.equal(settingsState.headless, false)
+  assert.equal(settingsState.subagentInheritance, false)
 })
 
 test('abortReasonOf & raceWithSignal preserve DSH plain AgentCancelCause object verbatim', async () => {

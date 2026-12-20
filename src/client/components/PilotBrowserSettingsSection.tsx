@@ -4,13 +4,16 @@ import { useCallback, useEffect, useState, type ReactNode, type SyntheticEvent }
 import {
   COOKIES_PATH,
   DEFAULT_PILOT_SETTINGS,
+  DOCTOR_PATH,
   INSTALL_BROWSER_PATH,
   SETTINGS_PATH,
   type BrowserDetectResult,
   type BrowserInstallState,
   type CookieDomainSummary,
+  type DoctorReport,
   type PilotBrowserSettings,
   type ProfileMode,
+  type ScreencastFormat,
   type SearchEngineId,
   type ViewportMode,
 } from '../../shared/protocol.ts'
@@ -42,6 +45,22 @@ export function PilotBrowserSettingsSection(): ReactNode {
   const [notice, setNotice] = useState<{ readonly kind: 'ok' | 'err'; readonly text: string } | null>(null)
   const [cookieInfo, setCookieInfo] = useState<CookiesApiResponse | null>(null)
   const [cookieBusy, setCookieBusy] = useState(false)
+  const [doctor, setDoctor] = useState<DoctorReport | null>(null)
+  const [doctorBusy, setDoctorBusy] = useState(false)
+
+  const runDoctor = async (): Promise<void> => {
+    setDoctorBusy(true)
+    try {
+      const res = await fetch(resolveHttpUrl(DOCTOR_PATH), { cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json().catch(() => null)) as DoctorReport | null
+      if (data) setDoctor(data)
+    } catch (err) {
+      setNotice({ kind: 'err', text: `体检失败：${err instanceof Error ? err.message : String(err)}` })
+    } finally {
+      setDoctorBusy(false)
+    }
+  }
 
   const loadCookies = useCallback(async () => {
     setCookieBusy(true)
@@ -265,7 +284,52 @@ export function PilotBrowserSettingsSection(): ReactNode {
           >
             <option value="desktop">桌面缩放适配（推荐，小窗口完整显示桌面网页）</option>
             <option value="responsive">1:1 响应式视口（跟随侧边栏实际像素）</option>
+            <option value="mobile">手机预设（390 × 844）</option>
+            <option value="tablet">平板预设（820 × 1180）</option>
           </select>
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">画面串流编码格式</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.screencastFormat}
+            onChange={(e) => {
+              const screencastFormat = e.currentTarget.value as ScreencastFormat
+              setSettings((s) => ({ ...s, screencastFormat }))
+            }}
+          >
+            <option value="webp">WebP（推荐，小字更清晰且体积更小）</option>
+            <option value="jpeg">JPEG（兼容优先）</option>
+          </select>
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">空闲自动休眠分钟数（0 = 不休眠）</span>
+          <input
+            type="number"
+            min={0}
+            max={240}
+            className="dpb-settings-input"
+            value={settings.idleSleepMinutes}
+            onChange={(e) => {
+              const idleSleepMinutes = Number(e.currentTarget.value)
+              setSettings((s) => ({ ...s, idleSleepMinutes }))
+            }}
+          />
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">附着已有浏览器 CDP 地址（可选，仅本机回环）</span>
+          <input
+            className="dpb-settings-input"
+            value={settings.cdpEndpoint}
+            placeholder="例如 http://127.0.0.1:9222（留空则使用内置管理内核）"
+            onChange={(e) => {
+              const cdpEndpoint = e.currentTarget.value
+              setSettings((s) => ({ ...s, cdpEndpoint }))
+            }}
+          />
         </label>
 
         <label className="dpb-settings-field">
@@ -371,6 +435,28 @@ export function PilotBrowserSettingsSection(): ReactNode {
             }}
           />
         </label>
+        <label className="dpb-settings-toggle">
+          <span>无头后台运行（关闭则显示独立桌面浏览器窗口）</span>
+          <input
+            type="checkbox"
+            checked={settings.headless}
+            onChange={(e) => {
+              const headless = e.currentTarget.checked
+              setSettings((s) => ({ ...s, headless }))
+            }}
+          />
+        </label>
+        <label className="dpb-settings-toggle">
+          <span>子代理共享当前对话侧边栏画面</span>
+          <input
+            type="checkbox"
+            checked={settings.subagentInheritance}
+            onChange={(e) => {
+              const subagentInheritance = e.currentTarget.checked
+              setSettings((s) => ({ ...s, subagentInheritance }))
+            }}
+          />
+        </label>
       </div>
 
       <div className="dpb-settings-card">
@@ -415,6 +501,38 @@ export function PilotBrowserSettingsSection(): ReactNode {
                   清除
                 </button>
               </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="dpb-settings-card">
+        <div className="dpb-settings-row">
+          <div className="dpb-settings-label-col">
+            <span className="dpb-settings-label">环境体检（Doctor）</span>
+            <span className="dpb-settings-desc">
+              {doctor
+                ? `${doctor.ok ? '全部正常' : `发现 ${doctor.warnings.length} 项提示`} · v${doctor.version} · ${doctor.nodeVersion}`
+                : '诊断内核、Profile 权限、连接模式与休眠标签状态'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="dpb-settings-btn"
+            disabled={doctorBusy}
+            onClick={() => void runDoctor()}
+          >
+            {doctorBusy ? '检测中…' : '运行体检'}
+          </button>
+        </div>
+        {doctor && (
+          <div className="dpb-doctor-grid">
+            <span>平台：{doctor.platform} / {doctor.arch}</span>
+            <span>编码：{doctor.screencastFormat.toUpperCase()}</span>
+            <span>运行模式：{doctor.headless ? '无头' : '有头窗口'}</span>
+            <span>标签：{doctor.runtime.tabs} 活跃 / {doctor.runtime.sleepingTabs} 休眠</span>
+            {doctor.warnings.map((w, i) => (
+              <span key={i} className="dpb-doctor-warn">⚠ {w}</span>
             ))}
           </div>
         )}

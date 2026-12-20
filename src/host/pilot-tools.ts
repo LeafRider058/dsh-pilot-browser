@@ -177,6 +177,19 @@ export function resolveSessionId(exec: ToolRunContextLike | undefined): string {
   return 'default'
 }
 
+function resolveEffectiveSessionId(
+  exec: ToolRunContextLike | undefined,
+  manager: BrowserSessionManager,
+  tracker?: AgentStatusTracker,
+): string {
+  const raw = resolveSessionId(exec)
+  tracker?.registerAgentFromExec(raw, exec?.agent)
+  if (manager.getSettings().subagentInheritance && tracker) {
+    return tracker.resolveRootSessionId(raw)
+  }
+  return raw
+}
+
 async function resolveTargetPoint(
   tab: ManagedTab,
   args: { readonly ref?: string; readonly x?: number; readonly y?: number },
@@ -268,7 +281,7 @@ export function createPilotBrowserTools(
     },
     async execute(args, exec) {
       const a = args as { url: string; tabId?: string; newTab?: boolean }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const targetTabId = a.newTab
         ? (a.tabId || `pilot-${Date.now().toString(36)}`)
@@ -340,7 +353,7 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '观察页面结构与可交互元素', kind: 'other' }),
     async execute(args, exec) {
       const a = (args ?? {}) as { tabId?: string; maxElements?: number }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -447,7 +460,7 @@ export function createPilotBrowserTools(
         clickCount?: number
         tabId?: string
       }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -516,7 +529,7 @@ export function createPilotBrowserTools(
     },
     async execute(args, exec) {
       const a = args as { text: string; ref?: string; clear?: boolean; submit?: boolean; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -569,7 +582,7 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '悬停目标元素', kind: 'other' }),
     async execute(args, exec) {
       const a = (args ?? {}) as { ref?: string; x?: number; y?: number; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -631,7 +644,7 @@ export function createPilotBrowserTools(
         y?: number
         tabId?: string
       }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -677,7 +690,7 @@ export function createPilotBrowserTools(
     presentCall: (args) => ({ card: 'generic', title: `按键 ${(args as { key?: string })?.key ?? ''}`, kind: 'other' }),
     async execute(args, exec) {
       const a = args as { key: string; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -737,7 +750,7 @@ export function createPilotBrowserTools(
     presentCall: (args) => ({ card: 'generic', title: `管理标签页 (${(args as { action?: string })?.action ?? ''})`, kind: 'other' }),
     async execute(args, exec) {
       const a = args as { action: 'list' | 'new' | 'switch' | 'close'; tabId?: string; url?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       if (a.action === 'new') {
         const id = a.tabId || `pilot-${Date.now().toString(36)}`
         const tab = await manager.ensureTab(sessionId, id, undefined, exec.signal)
@@ -792,7 +805,7 @@ export function createPilotBrowserTools(
         timeoutMs?: number
         tabId?: string
       }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
       const timeout = Math.max(200, Math.min(30_000, a.timeoutMs ?? 10_000))
@@ -861,7 +874,7 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '执行页面脚本检查', kind: 'other' }),
     async execute(args, exec) {
       const a = args as { expression: string; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
       const value = await raceWithSignal(
@@ -914,7 +927,7 @@ export function createPilotBrowserTools(
     }),
     async execute(args, exec) {
       const a = args as { reason: string; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId)
       manager.setActiveTab(sessionId, tab.tabId)
@@ -969,7 +982,7 @@ export function createPilotBrowserTools(
     }),
     async execute(args, exec) {
       const a = (args ?? {}) as { query?: string; maxChars?: number; acrossTabs?: boolean; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -1052,7 +1065,7 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '截取页面画面', kind: 'other' }),
     async execute(args, exec) {
       const a = (args ?? {}) as { fullPage?: boolean; ref?: string; annotate?: boolean; format?: 'png' | 'jpeg'; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
@@ -1130,7 +1143,7 @@ export function createPilotBrowserTools(
         filename?: string
         tabId?: string
       }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -1262,7 +1275,7 @@ export function createPilotBrowserTools(
         }>
         tabId?: string
       }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
@@ -1370,7 +1383,7 @@ export function createPilotBrowserTools(
     presentCall: () => ({ card: 'generic', title: '检查控制台与网络诊断', kind: 'other' }),
     async execute(args, exec) {
       const a = (args ?? {}) as { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string }
-      const sessionId = resolveSessionId(exec)
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       const snap = tab.diagnostics.getSnapshot({ onlyErrors: a.onlyErrors, limit: a.limit, clear: a.clear })

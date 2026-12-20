@@ -7,19 +7,28 @@ export const STATUS_PATH = '/api/dsh-pilot-browser/status'
 export const INSTALL_BROWSER_PATH = '/api/dsh-pilot-browser/install-browser'
 export const SETTINGS_PATH = '/api/dsh-pilot-browser/settings'
 export const COOKIES_PATH = '/api/dsh-pilot-browser/cookies'
+export const BOOKMARKS_PATH = '/api/dsh-pilot-browser/bookmarks'
+export const HISTORY_PATH = '/api/dsh-pilot-browser/history'
+export const DOCTOR_PATH = '/api/dsh-pilot-browser/doctor'
 
 export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
-export type ViewportMode = 'desktop' | 'responsive'
+export type ViewportMode = 'desktop' | 'responsive' | 'mobile' | 'tablet'
 export type ProfileMode = 'shared' | 'session' | 'ephemeral'
+export type ScreencastFormat = 'webp' | 'jpeg'
 
 export interface PilotBrowserSettings {
   readonly homepage: string
   readonly searchEngine: SearchEngineId
   readonly viewportMode: ViewportMode
   readonly profileMode: ProfileMode
+  readonly screencastFormat: ScreencastFormat
   readonly executablePath: string
   readonly proxyServer: string
   readonly screencastQuality: number
+  readonly headless: boolean
+  readonly cdpEndpoint: string
+  readonly idleSleepMinutes: number
+  readonly subagentInheritance: boolean
   readonly showVirtualCursor: boolean
   readonly showStatusHud: boolean
   readonly autoRevealSidebar: boolean
@@ -31,13 +40,65 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   searchEngine: 'bing',
   viewportMode: 'desktop',
   profileMode: 'shared',
+  screencastFormat: 'webp',
   executablePath: '',
   proxyServer: '',
   screencastQuality: 80,
+  headless: true,
+  cdpEndpoint: '',
+  idleSleepMinutes: 15,
+  subagentInheritance: true,
   showVirtualCursor: true,
   showStatusHud: true,
   autoRevealSidebar: true,
   progressiveTools: false,
+}
+
+export interface BookmarkEntry {
+  readonly id: string
+  readonly url: string
+  readonly title: string
+  readonly createdAt: number
+}
+
+export interface HistoryEntry {
+  readonly id: string
+  readonly url: string
+  readonly title: string
+  readonly visitedAt: number
+  readonly visits: number
+}
+
+export interface ContextMenuTargetInfo {
+  readonly x: number
+  readonly y: number
+  readonly selectedText: string
+  readonly linkUrl?: string
+  readonly imageUrl?: string
+  readonly selector?: string
+  readonly tag?: string
+}
+
+export interface DoctorReport {
+  readonly ok: boolean
+  readonly version: string
+  readonly nodeVersion: string
+  readonly platform: string
+  readonly arch: string
+  readonly browser: BrowserDetectResult
+  readonly profileMode: ProfileMode
+  readonly profileDir: string
+  readonly profileDirWritable: boolean
+  readonly headless: boolean
+  readonly cdpEndpoint: string
+  readonly screencastFormat: ScreencastFormat
+  readonly runtime: {
+    readonly connected: boolean
+    readonly contexts: number
+    readonly tabs: number
+    readonly sleepingTabs: number
+  }
+  readonly warnings: readonly string[]
 }
 
 export interface CookieDomainSummary {
@@ -220,6 +281,10 @@ export type ClientMessage =
   | { readonly type: 'dialog_action'; readonly dialogId: string; readonly accept: boolean; readonly promptText?: string }
   | { readonly type: 'inspect_point'; readonly x: number; readonly y: number; readonly capture?: boolean }
   | { readonly type: 'capture_to_chat'; readonly bbox?: ElementBBox }
+  | { readonly type: 'copy_selection' }
+  | { readonly type: 'find_in_page'; readonly query: string; readonly direction?: 'next' | 'prev' }
+  | { readonly type: 'find_clear' }
+  | { readonly type: 'context_menu_query'; readonly x: number; readonly y: number }
 
 export type HostMessage =
   | {
@@ -256,6 +321,9 @@ export type HostMessage =
       readonly width: number
       readonly height: number
     }
+  | { readonly type: 'clipboard_text'; readonly text: string }
+  | { readonly type: 'find_result'; readonly query: string; readonly activeIndex: number; readonly total: number }
+  | { readonly type: 'context_menu_info'; readonly info: ContextMenuTargetInfo }
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }

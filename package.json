@@ -1,6 +1,6 @@
 {
   "name": "dsh-pilot-browser",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "description": "Antigravity-style interactive AI sidebar browser plugin for DeepSeek Harness (DSH): unrestricted web rendering via CDP screencast, independent virtual cursor, live status HUD, and seamless human-in-the-loop takeover.",
   "author": {
