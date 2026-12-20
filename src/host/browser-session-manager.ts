@@ -1,5 +1,7 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
 import {
   DEFAULT_PILOT_SETTINGS,
@@ -7,16 +9,20 @@ import {
   type ActionLogKind,
   type BrowserDetectResult,
   type ControlMode,
+  type CookieDomainSummary,
   type CursorEventPayload,
+  type DialogKind,
   type HudState,
+  type PendingDialogInfo,
   type PilotBrowserSettings,
   type TabNavState,
+  type TabSummary,
 } from '../shared/protocol.ts'
 import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import type { SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
-import type { SettingsStore } from './settings-store.ts'
+import { defaultProfileRootDir, sanitizeProfileSegment, type SettingsStore } from './settings-store.ts'
 import {
   extractHostLabel,
   isLoopbackHttpUrl,
@@ -30,13 +36,21 @@ export interface TabEventListener {
   readonly onHudState?: (hud: HudState) => void
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
+  readonly onDialogState?: (dialog: PendingDialogInfo | null) => void
   readonly onFrame?: (frame: Uint8Array) => void
+}
+
+export interface PendingDialogEntry {
+  readonly info: PendingDialogInfo
+  readonly resolve: (accept: boolean, promptText?: string) => Promise<void>
 }
 
 export interface ManagedTab {
   readonly key: string
   readonly sessionId: string
   readonly tabId: string
+  readonly context: BrowserContext
+  readonly openerTabId?: string
   readonly page: Page
   readonly cdp: CDPSession
   readonly screencast: ScreencastController
@@ -45,6 +59,7 @@ export interface ManagedTab {
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
   pausedByUser: boolean
+  pendingDialog: PendingDialogEntry | null
   cursorPos: { x: number; y: number }
   lastCursor?: CursorEventPayload
   viewport: { width: number; height: number; dpr: number }
@@ -108,9 +123,24 @@ function buildUserAgentMetadata(major: string, platform = process.platform) {
   }
 }
 
+const LAUNCH_ARGS = [
+  '--disable-blink-features=AutomationControlled',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--autoplay-policy=document-user-activation-required',
+  '--lang=zh-CN',
+]
+
+function isPhaseBusy(phase: HudState['phase']): boolean {
+  return phase === 'thinking' || phase === 'observing' || phase === 'acting' || phase === 'navigating'
+}
+
 export class BrowserSessionManager {
   private browser: Browser | null = null
   private launching: Promise<Browser> | null = null
+  private sharedPersistentContext: BrowserContext | null = null
+  private creatingSharedContext: Promise<BrowserContext> | null = null
+  private readonly claimedInitialPages = new WeakSet<Page>()
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly creatingContexts = new Map<string, Promise<BrowserContext>>()
   private readonly tabs = new Map<string, ManagedTab>()
@@ -118,13 +148,25 @@ export class BrowserSessionManager {
   private readonly activeTabBySession = new Map<string, string>()
   private readonly revealedSessions = new Set<string>()
   private readonly settingsStore?: SettingsStore
+  private readonly profileRootDir: string
   private actionSeq = 0
+  private dialogSeq = 0
+  private popupSeq = 0
   private disposed = false
   onRevealTab?: (sessionId: string, tabId: string, url?: string) => void
   onActiveTabChanged?: (sessionId: string, tab: ManagedTab) => void
+  onTabsChanged?: (sessionId: string, tabs: readonly TabSummary[], activeTabId: string | null) => void
 
-  constructor(settingsStore?: SettingsStore) {
+  constructor(settingsStore?: SettingsStore, profileRootDir = defaultProfileRootDir()) {
     this.settingsStore = settingsStore
+    this.profileRootDir = profileRootDir
+  }
+
+  getProfileDir(): string {
+    const mode = this.getSettings().profileMode
+    if (mode === 'shared') return join(this.profileRootDir, 'default')
+    if (mode === 'session') return join(this.profileRootDir, 'sessions')
+    return '(无痕临时模式)'
   }
 
   getSettings(): PilotBrowserSettings {
@@ -135,21 +177,40 @@ export class BrowserSessionManager {
     return detectLocalBrowser(this.getSettings().executablePath)
   }
 
+  private async resetAllBrowsers(): Promise<void> {
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.pendingDialog) {
+        await tab.pendingDialog.resolve(false).catch(() => undefined)
+        tab.pendingDialog = null
+      }
+      await tab.screencast.dispose().catch(() => undefined)
+      if (!tab.page.isClosed()) await tab.page.close().catch(() => undefined)
+    }
+    this.tabs.clear()
+    this.activeTabBySession.clear()
+
+    if (this.sharedPersistentContext) {
+      const shared = this.sharedPersistentContext
+      this.sharedPersistentContext = null
+      await shared.close().catch(() => undefined)
+    }
+    for (const ctx of [...this.contexts.values()]) {
+      await ctx.close().catch(() => undefined)
+    }
+    this.contexts.clear()
+    if (this.browser) {
+      await this.browser.close().catch(() => undefined)
+      this.browser = null
+    }
+  }
+
   async applySettings(next: PilotBrowserSettings, prev: PilotBrowserSettings): Promise<void> {
-    if (next.executablePath !== prev.executablePath || next.proxyServer !== prev.proxyServer) {
-      for (const tab of [...this.tabs.values()]) {
-        await tab.screencast.dispose().catch(() => undefined)
-        if (!tab.page.isClosed()) await tab.page.close().catch(() => undefined)
-      }
-      this.tabs.clear()
-      for (const ctx of [...this.contexts.values()]) {
-        await ctx.close().catch(() => undefined)
-      }
-      this.contexts.clear()
-      if (this.browser) {
-        await this.browser.close().catch(() => undefined)
-        this.browser = null
-      }
+    if (
+      next.executablePath !== prev.executablePath ||
+      next.proxyServer !== prev.proxyServer ||
+      next.profileMode !== prev.profileMode
+    ) {
+      await this.resetAllBrowsers()
       return
     }
     if (next.screencastQuality !== prev.screencastQuality) {
@@ -157,6 +218,32 @@ export class BrowserSessionManager {
         tab.screencast.scheduleRestart()
       }
     }
+  }
+
+  private async launchPersistent(userDataDir: string): Promise<BrowserContext> {
+    const settings = this.getSettings()
+    const detected = this.detectBrowser()
+    if (!detected.found || !detected.executablePath) {
+      throw new Error(`未检测到本机 Chrome/Edge/Chromium，请先安装：${detected.installCommand}`)
+    }
+    mkdirSync(userDataDir, { recursive: true })
+    const proxy = settings.proxyServer.trim()
+    const provisionalUa = buildRealisticUserAgent('136')
+    const context = await chromium.launchPersistentContext(userDataDir, {
+      executablePath: detected.executablePath,
+      headless: true,
+      ...(proxy ? { proxy: { server: proxy } } : {}),
+      args: LAUNCH_ARGS,
+      viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
+      deviceScaleFactor: 1,
+      ignoreHTTPSErrors: true,
+      userAgent: provisionalUa,
+      locale: 'zh-CN',
+      extraHTTPHeaders: {
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+    })
+    return context
   }
 
   private async ensureBrowser(signal?: AbortSignal): Promise<Browser> {
@@ -179,19 +266,18 @@ export class BrowserSessionManager {
           executablePath: detected.executablePath,
           headless: true,
           ...(proxy ? { proxy: { server: proxy } } : {}),
-          args: [
-            '--disable-blink-features=AutomationControlled',
-            '--no-first-run',
-            '--no-default-browser-check',
-            '--lang=zh-CN',
-          ],
+          args: LAUNCH_ARGS,
         })
         browser.on('disconnected', () => {
           if (this.browser === browser) {
             this.browser = null
           }
           this.contexts.clear()
-          this.tabs.clear()
+          for (const [k, t] of [...this.tabs.entries()]) {
+            if (t.context !== this.sharedPersistentContext) {
+              this.tabs.delete(k)
+            }
+          }
         })
         this.browser = browser
         return browser
@@ -204,28 +290,81 @@ export class BrowserSessionManager {
     return raceWithSignal(this.launching, signal)
   }
 
+  private async ensureSharedPersistentContext(signal?: AbortSignal): Promise<BrowserContext> {
+    throwIfAborted(signal)
+    if (this.disposed) {
+      throw new Error('BrowserSessionManager has been disposed')
+    }
+    if (this.sharedPersistentContext) {
+      return this.sharedPersistentContext
+    }
+    if (!this.creatingSharedContext) {
+      this.creatingSharedContext = (async () => {
+        const dir = join(this.profileRootDir, 'default')
+        const context = await this.launchPersistent(dir)
+        context.on('close', () => {
+          if (this.sharedPersistentContext === context) {
+            this.sharedPersistentContext = null
+          }
+          const affectedSessions = new Set<string>()
+          for (const [k, t] of [...this.tabs.entries()]) {
+            if (t.context === context) {
+              this.tabs.delete(k)
+              affectedSessions.add(t.sessionId)
+            }
+          }
+          for (const sid of affectedSessions) {
+            this.emitTabsState(sid)
+          }
+        })
+        this.sharedPersistentContext = context
+        return context
+      })()
+      this.creatingSharedContext.finally(() => {
+        this.creatingSharedContext = null
+      }).catch(() => undefined)
+    }
+    return raceWithSignal(this.creatingSharedContext, signal)
+  }
+
   private async ensureContext(sessionId: string, signal?: AbortSignal): Promise<BrowserContext> {
     throwIfAborted(signal)
+    if (this.disposed) {
+      throw new Error('BrowserSessionManager has been disposed')
+    }
+    const mode = this.getSettings().profileMode
+    if (mode === 'shared') {
+      return this.ensureSharedPersistentContext(signal)
+    }
+
     const existing = this.contexts.get(sessionId)
     if (existing) return existing
     let pending = this.creatingContexts.get(sessionId)
     if (!pending) {
       pending = (async () => {
-        const browser = await this.ensureBrowser()
-        const major = extractChromeMajorVersion(browser.version())
-        const userAgent = buildRealisticUserAgent(major)
-        const context = await browser.newContext({
-          viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
-          deviceScaleFactor: 1,
-          ignoreHTTPSErrors: true,
-          userAgent,
-          locale: 'zh-CN',
-          extraHTTPHeaders: {
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          },
-        })
+        let context: BrowserContext
+        if (mode === 'session') {
+          const dir = join(this.profileRootDir, 'sessions', sanitizeProfileSegment(sessionId))
+          context = await this.launchPersistent(dir)
+        } else {
+          const browser = await this.ensureBrowser()
+          const major = extractChromeMajorVersion(browser.version())
+          const userAgent = buildRealisticUserAgent(major)
+          context = await browser.newContext({
+            viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height },
+            deviceScaleFactor: 1,
+            ignoreHTTPSErrors: true,
+            userAgent,
+            locale: 'zh-CN',
+            extraHTTPHeaders: {
+              'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            },
+          })
+        }
         context.on('close', () => {
-          this.contexts.delete(sessionId)
+          if (this.contexts.get(sessionId) === context) {
+            this.contexts.delete(sessionId)
+          }
         })
         this.contexts.set(sessionId, context)
         return context
@@ -238,6 +377,83 @@ export class BrowserSessionManager {
       }).catch(() => undefined)
     }
     return raceWithSignal(pending, signal)
+  }
+
+  private getOpenContexts(): BrowserContext[] {
+    const out: BrowserContext[] = []
+    if (this.sharedPersistentContext) out.push(this.sharedPersistentContext)
+    for (const ctx of this.contexts.values()) {
+      if (ctx !== this.sharedPersistentContext) out.push(ctx)
+    }
+    return out
+  }
+
+  async listCookieDomains(): Promise<CookieDomainSummary[]> {
+    const counts = new Map<string, number>()
+    for (const ctx of this.getOpenContexts()) {
+      try {
+        const cookies = await ctx.cookies()
+        for (const c of cookies) {
+          const domain = (c.domain || '').replace(/^\./, '').toLowerCase()
+          if (!domain) continue
+          counts.set(domain, (counts.get(domain) ?? 0) + 1)
+        }
+      } catch {
+        // ignore closed contexts
+      }
+    }
+    return [...counts.entries()]
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain))
+  }
+
+  async clearCookies(domain?: string): Promise<{ readonly cleared: number }> {
+    const normalizedTarget = domain ? domain.trim().replace(/^\./, '').toLowerCase() : ''
+    let cleared = 0
+    for (const ctx of this.getOpenContexts()) {
+      try {
+        if (!normalizedTarget) {
+          const before = await ctx.cookies()
+          cleared += before.length
+          await ctx.clearCookies()
+        } else {
+          const all = await ctx.cookies()
+          const matchedDomains = new Set<string>()
+          for (const c of all) {
+            const rawDom = (c.domain || '').toLowerCase()
+            const bare = rawDom.replace(/^\./, '')
+            if (bare === normalizedTarget || bare.endsWith(`.${normalizedTarget}`)) {
+              cleared += 1
+              matchedDomains.add(rawDom)
+            }
+          }
+          for (const dom of matchedDomains) {
+            await ctx.clearCookies({ domain: dom }).catch(() => undefined)
+          }
+        }
+      } catch {
+        // ignore closed contexts
+      }
+    }
+
+    if (normalizedTarget) {
+      for (const tab of this.tabs.values()) {
+        if (tab.page.isClosed()) continue
+        try {
+          const u = new URL(tab.page.url())
+          const host = u.hostname.toLowerCase()
+          if (host === normalizedTarget || host.endsWith(`.${normalizedTarget}`)) {
+            await tab.cdp.send('Storage.clearDataForOrigin', {
+              origin: u.origin,
+              storageTypes: 'cookies,local_storage,session_storage,indexeddb',
+            }).catch(() => undefined)
+          }
+        } catch {
+          // ignore non-http URLs
+        }
+      }
+    }
+    return { cleared }
   }
 
   async ensureTab(
@@ -273,18 +489,58 @@ export class BrowserSessionManager {
     return tab
   }
 
+  async createNewTab(
+    sessionId: string,
+    url?: string,
+    viewport?: { width?: number; height?: number; dpr?: number },
+    signal?: AbortSignal,
+  ): Promise<ManagedTab> {
+    const tabId = `pilot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const tab = await this.ensureTab(sessionId, tabId, viewport, signal)
+    this.setActiveTab(sessionId, tabId)
+    if (url) {
+      await this.navigate(tab, url, signal)
+    }
+    return tab
+  }
+
   private async createManagedTab(
     sessionId: string,
     tabId: string,
     viewport?: { width?: number; height?: number; dpr?: number },
   ): Promise<ManagedTab> {
+    const context = await this.ensureContext(sessionId)
+    const isPersistent = this.getSettings().profileMode !== 'ephemeral'
+    let page: Page | undefined
+    if (isPersistent) {
+      const existingPages = context.pages()
+      page = existingPages.find(
+        (p) => !p.isClosed() && !this.claimedInitialPages.has(p) && p.url() === 'about:blank' && ![...this.tabs.values()].some((t) => t.page === p),
+      )
+      if (page) {
+        this.claimedInitialPages.add(page)
+      }
+    }
+    if (!page) {
+      page = await context.newPage()
+      this.claimedInitialPages.add(page)
+    }
+    return this.initializeManagedTab(sessionId, tabId, context, page, viewport)
+  }
+
+  private async initializeManagedTab(
+    sessionId: string,
+    tabId: string,
+    context: BrowserContext,
+    page: Page,
+    viewport?: { width?: number; height?: number; dpr?: number },
+    openerTabId?: string,
+  ): Promise<ManagedTab> {
     const key = `${sessionId}:${tabId}`
     const vp = clampViewport(viewport?.width, viewport?.height, viewport?.dpr)
-    const context = await this.ensureContext(sessionId)
-    const page = await context.newPage()
-    await page.setViewportSize({ width: vp.width, height: vp.height })
+    await page.setViewportSize({ width: vp.width, height: vp.height }).catch(() => undefined)
     const cdp = await context.newCDPSession(page)
-    const major = extractChromeMajorVersion(page.context().browser()?.version() ?? '')
+    const major = extractChromeMajorVersion(context.browser()?.version() ?? '')
     const userAgent = buildRealisticUserAgent(major)
     const cdpPlatform = process.platform === 'darwin' ? 'MacIntel' : process.platform === 'linux' ? 'Linux x86_64' : 'Win32'
     await cdp.send('Emulation.setUserAgentOverride', {
@@ -307,10 +563,15 @@ export class BrowserSessionManager {
       },
     })
 
+    const initialRawUrl = page.url()
+    const initialUrl = initialRawUrl && initialRawUrl !== 'about:blank' ? initialRawUrl : ''
+
     managed = {
       key,
       sessionId,
       tabId,
+      context,
+      ...(openerTabId ? { openerTabId } : {}),
       page,
       cdp,
       screencast,
@@ -319,11 +580,12 @@ export class BrowserSessionManager {
       actionLog: [],
       listeners: new Set(),
       pausedByUser: false,
+      pendingDialog: null,
       cursorPos: { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) },
       viewport: vp,
       navState: {
-        url: '',
-        title: 'Pilot Browser',
+        url: initialUrl,
+        title: initialUrl ? extractHostLabel(initialUrl) : 'Pilot Browser',
         loading: false,
         canGoBack: false,
         canGoForward: false,
@@ -395,54 +657,141 @@ export class BrowserSessionManager {
         )
       }
     })
+
+    // Adopt window.open / _blank popups as real managed tabs to preserve window.opener (OAuth logins)
     page.on('popup', (popup) => {
       void (async () => {
         try {
-          const initialUrl = popup.url()
-          const directTarget = unwrapRedirectUrl(initialUrl)
-          if (directTarget) {
-            await popup.close().catch(() => undefined)
-            await this.navigate(managed, directTarget)
-            return
-          }
+          if (popup.isClosed()) return
+          this.claimedInitialPages.add(popup)
+          this.popupSeq += 1
+          const popupTabId = `pilot-pop-${this.popupSeq}-${Date.now().toString(36)}`
+          const popupTab = await this.initializeManagedTab(
+            sessionId,
+            popupTabId,
+            context,
+            popup,
+            managed.viewport,
+            managed.tabId,
+          )
+          this.setActiveTab(sessionId, popupTabId)
+          this.recordAction(managed, 'tabs', '打开新标签页/弹窗', popupTab.navState.url || undefined)
 
-          if (!initialUrl || initialUrl === 'about:blank' || isRedirectTrampolineUrl(initialUrl)) {
-            await popup.waitForURL(
-              (u) => {
-                const s = u.toString()
-                return Boolean(s && s !== 'about:blank' && !isRedirectTrampolineUrl(s))
-              },
-              { timeout: 5_000 },
-            ).catch(() => undefined)
-            if (!popup.url() || popup.url() === 'about:blank') {
-              await popup.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined)
+          const rawInitial = popup.url()
+          if (isRedirectTrampolineUrl(rawInitial)) {
+            const direct = unwrapRedirectUrl(rawInitial)
+            if (direct) {
+              await this.navigate(popupTab, direct)
             }
-          }
-
-          const rawUrl = popup.url()
-          const targetUrl = unwrapRedirectUrl(rawUrl) ?? rawUrl
-          await popup.close().catch(() => undefined)
-          if (targetUrl && targetUrl !== 'about:blank' && /^https?:\/\//i.test(targetUrl)) {
-            await this.navigate(managed, targetUrl)
           }
         } catch {
           // ignore popup errors
         }
       })()
     })
+
+    // Intercept native alert/confirm/prompt/beforeunload dialogs and surface to UI
+    page.on('dialog', (dialog) => {
+      this.dialogSeq += 1
+      const id = `dlg-${this.dialogSeq}`
+      const rawType = dialog.type()
+      const kind: DialogKind =
+        rawType === 'confirm' || rawType === 'prompt' || rawType === 'beforeunload' ? rawType : 'alert'
+      const info: PendingDialogInfo = {
+        id,
+        type: kind,
+        message: dialog.message(),
+        ...(kind === 'prompt' ? { defaultValue: dialog.defaultValue() } : {}),
+        ts: Date.now(),
+      }
+      let settled = false
+      managed.pendingDialog = {
+        info,
+        resolve: async (accept, promptText) => {
+          if (settled) return
+          settled = true
+          try {
+            if (accept) {
+              await dialog.accept(kind === 'prompt' ? (promptText ?? info.defaultValue ?? '') : undefined)
+            } else {
+              await dialog.dismiss()
+            }
+          } catch {
+            // dialog may already be closed
+          }
+        },
+      }
+      this.emitDialogState(managed, info)
+      this.emitCursor(managed, { action: 'hide', x: managed.cursorPos.x, y: managed.cursorPos.y })
+      this.setHud(managed, 'waiting_human', '页面弹出对话框，请您确认处理', 'human', info.message.slice(0, 60))
+      this.recordAction(managed, 'dialog', `原生弹窗 (${kind})`, info.message.slice(0, 60))
+    })
+
     page.on('close', () => {
+      if (managed.pendingDialog) {
+        const entry = managed.pendingDialog
+        managed.pendingDialog = null
+        this.emitDialogState(managed, null)
+        void entry.resolve(false).catch(() => undefined)
+      }
       this.tabs.delete(key)
       void screencast.dispose()
+      if (this.activeTabBySession.get(sessionId) === tabId) {
+        const fallback =
+          (managed.openerTabId ? this.getTab(sessionId, managed.openerTabId) : undefined) ??
+          this.getSessionTabs(sessionId).slice(-1)[0]
+        if (fallback && !fallback.page.isClosed()) {
+          this.setActiveTab(sessionId, fallback.tabId)
+        } else {
+          this.activeTabBySession.delete(sessionId)
+        }
+      }
+      this.emitTabsState(sessionId)
     })
 
     const prevActive = this.activeTabBySession.get(sessionId)
     this.tabs.set(key, managed)
     this.activeTabBySession.set(sessionId, tabId)
     await screencast.start()
+    if (initialUrl) {
+      await syncNavState(false).catch(() => undefined)
+    }
+    this.emitTabsState(sessionId)
     if (prevActive !== tabId) {
       this.onActiveTabChanged?.(sessionId, managed)
     }
     return managed
+  }
+
+  async resolveDialog(tab: ManagedTab, dialogId: string, accept: boolean, promptText?: string): Promise<boolean> {
+    const pending = tab.pendingDialog
+    if (!pending || pending.info.id !== dialogId) return false
+    tab.pendingDialog = null
+    this.emitDialogState(tab, null)
+    await pending.resolve(accept, promptText)
+    this.recordAction(tab, 'dialog', accept ? '已确认原生对话框' : '已取消原生对话框')
+    if (tab.pausedByUser) {
+      this.setHud(tab, 'paused_by_user', '已由您接管 · AI 已暂停', 'human')
+    } else {
+      this.setHud(tab, 'idle', '就绪 · 自由浏览模式', 'human')
+    }
+    if (!tab.page.isClosed()) {
+      try {
+        const title = await tab.page.title()
+        const rawUrl = tab.page.url()
+        const url = rawUrl === 'about:blank' ? '' : rawUrl
+        tab.navState = {
+          ...tab.navState,
+          url,
+          title: title || extractHostLabel(url),
+        }
+        this.emitNavState(tab, tab.navState)
+      } catch {
+        // ignore if page navigated or closed
+      }
+    }
+    await tab.screencast.captureSnapshotFrame().catch(() => undefined)
+    return true
   }
 
   addTabListener(tab: ManagedTab, listener: TabEventListener): () => void {
@@ -459,6 +808,7 @@ export class BrowserSessionManager {
   private emitNavState(tab: ManagedTab, state: TabNavState): void {
     tab.onNavState?.(state)
     for (const l of tab.listeners) l.onNavState?.(state)
+    this.emitTabsState(tab.sessionId)
   }
 
   private emitHudState(tab: ManagedTab, hud: HudState): void {
@@ -471,9 +821,18 @@ export class BrowserSessionManager {
     for (const l of tab.listeners) l.onActionLog?.(entries)
   }
 
+  private emitDialogState(tab: ManagedTab, dialog: PendingDialogInfo | null): void {
+    for (const l of tab.listeners) l.onDialogState?.(dialog)
+  }
+
   private emitFrame(tab: ManagedTab, frame: Uint8Array): void {
     tab.onFrame?.(frame)
     for (const l of tab.listeners) l.onFrame?.(frame)
+  }
+
+  private emitTabsState(sessionId: string): void {
+    const activeId = this.activeTabBySession.get(sessionId) ?? null
+    this.onTabsChanged?.(sessionId, this.listTabSummaries(sessionId), activeId)
   }
 
   getTab(sessionId: string, tabId: string): ManagedTab | undefined {
@@ -509,6 +868,7 @@ export class BrowserSessionManager {
     if (!tab || tab.page.isClosed()) return undefined
     const prev = this.activeTabBySession.get(sessionId)
     this.activeTabBySession.set(sessionId, tabId)
+    this.emitTabsState(sessionId)
     if (prev !== tabId) {
       this.onActiveTabChanged?.(sessionId, tab)
     }
@@ -576,6 +936,24 @@ export class BrowserSessionManager {
           url: tab.navState.url,
           title: tab.navState.title,
           active: tab.tabId === activeId,
+        })
+      }
+    }
+    return out
+  }
+
+  listTabSummaries(sessionId: string): TabSummary[] {
+    const activeId = this.activeTabBySession.get(sessionId)
+    const out: TabSummary[] = []
+    for (const tab of this.tabs.values()) {
+      if (tab.sessionId === sessionId && !tab.page.isClosed()) {
+        out.push({
+          tabId: tab.tabId,
+          url: tab.navState.url,
+          title: tab.navState.title,
+          loading: tab.navState.loading,
+          active: tab.tabId === activeId,
+          aiBusy: isPhaseBusy(tab.hud.phase),
         })
       }
     }
@@ -674,6 +1052,7 @@ export class BrowserSessionManager {
     controlMode: ControlMode = tab.hud.controlMode,
     detail?: string,
   ): void {
+    const wasBusy = isPhaseBusy(tab.hud.phase)
     tab.hud = {
       phase,
       label,
@@ -682,6 +1061,9 @@ export class BrowserSessionManager {
       pausedByUser: tab.pausedByUser,
     }
     this.emitHudState(tab, tab.hud)
+    if (wasBusy !== isPhaseBusy(phase)) {
+      this.emitTabsState(tab.sessionId)
+    }
   }
 
   async navigate(tab: ManagedTab, rawInput: string, signal?: AbortSignal): Promise<void> {
@@ -879,11 +1261,28 @@ export class BrowserSessionManager {
     const key = `${sessionId}:${tabId}`
     const tab = this.tabs.get(key)
     if (!tab) return
+    if (tab.pendingDialog) {
+      const entry = tab.pendingDialog
+      tab.pendingDialog = null
+      this.emitDialogState(tab, null)
+      await entry.resolve(false).catch(() => undefined)
+    }
     this.tabs.delete(key)
     await tab.screencast.dispose()
     if (!tab.page.isClosed()) {
       await tab.page.close().catch(() => undefined)
     }
+    if (this.activeTabBySession.get(sessionId) === tabId) {
+      const fallback =
+        (tab.openerTabId ? this.getTab(sessionId, tab.openerTabId) : undefined) ??
+        this.getSessionTabs(sessionId).slice(-1)[0]
+      if (fallback && !fallback.page.isClosed()) {
+        this.setActiveTab(sessionId, fallback.tabId)
+      } else {
+        this.activeTabBySession.delete(sessionId)
+      }
+    }
+    this.emitTabsState(sessionId)
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -895,7 +1294,7 @@ export class BrowserSessionManager {
       }
     }
     const ctx = this.contexts.get(sessionId)
-    if (ctx) {
+    if (ctx && ctx !== this.sharedPersistentContext) {
       this.contexts.delete(sessionId)
       await ctx.close().catch(() => undefined)
     }
@@ -903,8 +1302,8 @@ export class BrowserSessionManager {
 
   stats(): { connected: boolean; contexts: number; tabs: number } {
     return {
-      connected: Boolean(this.browser?.isConnected()),
-      contexts: this.contexts.size,
+      connected: Boolean(this.browser?.isConnected() || this.sharedPersistentContext || this.contexts.size > 0),
+      contexts: this.getOpenContexts().length,
       tabs: this.tabs.size,
     }
   }
@@ -912,20 +1311,6 @@ export class BrowserSessionManager {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
-    for (const tab of [...this.tabs.values()]) {
-      await tab.screencast.dispose().catch(() => undefined)
-      if (!tab.page.isClosed()) {
-        await tab.page.close().catch(() => undefined)
-      }
-    }
-    this.tabs.clear()
-    for (const ctx of [...this.contexts.values()]) {
-      await ctx.close().catch(() => undefined)
-    }
-    this.contexts.clear()
-    if (this.browser) {
-      await this.browser.close().catch(() => undefined)
-      this.browser = null
-    }
+    await this.resetAllBrowsers()
   }
 }

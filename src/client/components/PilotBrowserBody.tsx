@@ -58,6 +58,9 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const [viewportModeOverride, setViewportModeOverride] = useState<ViewportMode | null>(null)
   const [containerSize, setContainerSize] = useState<{ width: number; height: number } | null>(null)
   const [remoteVpSize, setRemoteVpSize] = useState<{ width: number; height: number }>({ width: 1366, height: 900 })
+  const [autoTakeoverToast, setAutoTakeoverToast] = useState<string | null>(null)
+  const [promptInput, setPromptInput] = useState('')
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const viewportMode: ViewportMode = viewportModeOverride ?? snap.settings.viewportMode ?? 'desktop'
 
@@ -137,6 +140,9 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           navState: msg.navState,
           hud: msg.hud,
           actionLog: msg.actionLog ?? prev.actionLog,
+          tabs: msg.tabs ?? prev.tabs,
+          activeTabId: msg.activeTabId ?? msg.tabId,
+          dialog: msg.dialog ?? null,
           browser: msg.browser,
           settings: msg.settings ?? prev.settings,
           hostError: undefined,
@@ -168,6 +174,20 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
           actionLog: entries,
+        }))
+      },
+      onTabsState: (tabs, activeTabId) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          tabs,
+          activeTabId,
+        }))
+      },
+      onDialogState: (dialog) => {
+        setPromptInput(dialog?.defaultValue ?? '')
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          dialog,
         }))
       },
       onBrowserInstallState: (installState, browser) => {
@@ -286,7 +306,36 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     imeRef.current?.focus()
   }
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current)
+        toastTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const { navState, hud, actionLog, tabs, activeTabId, dialog, connected, browser, installState, settings, hostError } = snap
+  const hasUrl = Boolean(navState.url)
+  const displayError = navState.error || hostError
+  const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
+  const isAiWorking =
+    hud.phase === 'thinking' || hud.phase === 'observing' || hud.phase === 'acting' || hud.phase === 'navigating'
+
+  const triggerAutoTakeover = (): void => {
+    if (!isAiWorking || isPausedOrWaiting) return
+    wsRef.current?.takeover()
+    setAutoTakeoverToast('已自动接管 · 完成后点击「交回 AI 继续」')
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null
+      setAutoTakeoverToast(null)
+    }, 2600)
+  }
+
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>): void => {
+    // Prevent passive cursor hover from interfering while AI is actively driving
+    if (isAiWorking && !isPausedOrWaiting) return
     const now = performance.now()
     if (now - lastMoveAtRef.current < 16) return
     lastMoveAtRef.current = now
@@ -297,6 +346,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>): void => {
     e.preventDefault()
     imeRef.current?.focus()
+    triggerAutoTakeover()
     const { x, y } = toRemoteCoords(e)
     wsRef.current?.sendMouse('down', x, y, {
       button: mapMouseButton(e.button),
@@ -315,6 +365,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   }
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>): void => {
+    triggerAutoTakeover()
     const rect = canvasRef.current?.getBoundingClientRect()
     const scaleFactor = rect && rect.width > 0
       ? Math.max(1, Math.min(2.5, remoteVpRef.current.width / rect.width))
@@ -326,13 +377,6 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
       modifiers: eventModifiers(e),
     })
   }
-
-  const { navState, hud, actionLog, connected, browser, installState, settings, hostError } = snap
-  const hasUrl = Boolean(navState.url)
-  const displayError = navState.error || hostError
-  const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
-  const isAiWorking =
-    hud.phase === 'thinking' || hud.phase === 'observing' || hud.phase === 'acting' || hud.phase === 'navigating'
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (composingRef.current || e.nativeEvent.isComposing) return
@@ -385,6 +429,55 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
   return (
     <div className="dpb-root">
+      {tabs.length > 0 && (
+        <div className="dpb-tabstrip" role="tablist" aria-label="会话浏览器标签页">
+          <div className="dpb-tabstrip-list">
+            {tabs.map((t) => {
+              const isActive = t.tabId === activeTabId || t.active
+              return (
+                <div
+                  key={t.tabId}
+                  role="tab"
+                  aria-selected={isActive}
+                  className="dpb-tab-item"
+                  data-active={isActive ? 'true' : 'false'}
+                  title={t.url || t.title}
+                  onClick={() => {
+                    if (!isActive) wsRef.current?.switchTab(t.tabId)
+                  }}
+                >
+                  <span
+                    className="dpb-tab-dot"
+                    data-state={t.aiBusy ? 'ai' : t.loading ? 'loading' : 'idle'}
+                  />
+                  <span className="dpb-tab-title">{t.title || '新标签页'}</span>
+                  <button
+                    type="button"
+                    className="dpb-tab-close"
+                    aria-label={`关闭 ${t.title || '标签页'}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      wsRef.current?.closeTab(t.tabId)
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+          <button
+            type="button"
+            className="dpb-tab-add"
+            title="新建标签页"
+            aria-label="新建标签页"
+            onClick={() => wsRef.current?.newTab()}
+          >
+            +
+          </button>
+        </div>
+      )}
+
       <div className="dpb-toolbar">
         <div className="dpb-toolbar-nav">
           <button
@@ -581,6 +674,63 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
             <p className="dpb-start-sub">
               <code>{browser.installCommand}</code>
             </p>
+          </div>
+        )}
+
+        {autoTakeoverToast && (
+          <div className="dpb-takeover-toast" role="status">
+            {autoTakeoverToast}
+          </div>
+        )}
+
+        {dialog && (
+          <div className="dpb-dialog-backdrop" role="dialog" aria-modal="true" aria-label="页面对话框">
+            <div className="dpb-dialog-card">
+              <div className="dpb-dialog-title">
+                {dialog.type === 'confirm'
+                  ? '页面确认'
+                  : dialog.type === 'prompt'
+                    ? '页面输入'
+                    : dialog.type === 'beforeunload'
+                      ? '离开页面确认'
+                      : '页面提示'}
+              </div>
+              <div className="dpb-dialog-message">{dialog.message}</div>
+              {dialog.type === 'prompt' && (
+                <input
+                  className="dpb-dialog-input"
+                  value={promptInput}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value
+                    setPromptInput(val)
+                  }}
+                />
+              )}
+              <div className="dpb-dialog-actions">
+                {dialog.type !== 'alert' && (
+                  <button
+                    type="button"
+                    className="dpb-settings-btn"
+                    onClick={() => wsRef.current?.respondDialog(dialog.id, false)}
+                  >
+                    取消
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="dpb-settings-btn dpb-settings-btn-primary"
+                  onClick={() =>
+                    wsRef.current?.respondDialog(
+                      dialog.id,
+                      true,
+                      dialog.type === 'prompt' ? promptInput : undefined,
+                    )
+                  }
+                >
+                  确定
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

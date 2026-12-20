@@ -6,14 +6,17 @@ export const WS_PATH = '/pilot-browser/ws'
 export const STATUS_PATH = '/api/dsh-pilot-browser/status'
 export const INSTALL_BROWSER_PATH = '/api/dsh-pilot-browser/install-browser'
 export const SETTINGS_PATH = '/api/dsh-pilot-browser/settings'
+export const COOKIES_PATH = '/api/dsh-pilot-browser/cookies'
 
 export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
 export type ViewportMode = 'desktop' | 'responsive'
+export type ProfileMode = 'shared' | 'session' | 'ephemeral'
 
 export interface PilotBrowserSettings {
   readonly homepage: string
   readonly searchEngine: SearchEngineId
   readonly viewportMode: ViewportMode
+  readonly profileMode: ProfileMode
   readonly executablePath: string
   readonly proxyServer: string
   readonly screencastQuality: number
@@ -26,12 +29,37 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   homepage: 'https://www.bing.com',
   searchEngine: 'bing',
   viewportMode: 'desktop',
+  profileMode: 'shared',
   executablePath: '',
   proxyServer: '',
   screencastQuality: 80,
   showVirtualCursor: true,
   showStatusHud: true,
   autoRevealSidebar: true,
+}
+
+export interface CookieDomainSummary {
+  readonly domain: string
+  readonly count: number
+}
+
+export interface TabSummary {
+  readonly tabId: string
+  readonly url: string
+  readonly title: string
+  readonly loading: boolean
+  readonly active: boolean
+  readonly aiBusy: boolean
+}
+
+export type DialogKind = 'alert' | 'confirm' | 'prompt' | 'beforeunload'
+
+export interface PendingDialogInfo {
+  readonly id: string
+  readonly type: DialogKind
+  readonly message: string
+  readonly defaultValue?: string
+  readonly ts: number
 }
 
 export interface BrowserInstallState {
@@ -87,6 +115,7 @@ export type ActionLogKind =
   | 'eval'
   | 'tabs'
   | 'wait'
+  | 'dialog'
   | 'human'
   | 'system'
 
@@ -167,7 +196,10 @@ export type ClientMessage =
   | { readonly type: 'subscribe_reveal' }
   | { readonly type: 'takeover' }
   | { readonly type: 'resume_ai'; readonly note?: string }
-  | { readonly type: 'close_tab' }
+  | { readonly type: 'new_tab'; readonly url?: string }
+  | { readonly type: 'switch_tab'; readonly tabId: string }
+  | { readonly type: 'close_tab'; readonly tabId?: string }
+  | { readonly type: 'dialog_action'; readonly dialogId: string; readonly accept: boolean; readonly promptText?: string }
 
 export type HostMessage =
   | {
@@ -180,11 +212,16 @@ export type HostMessage =
       readonly browser: BrowserDetectResult
       readonly actionLog?: readonly ActionLogEntry[]
       readonly settings?: PilotBrowserSettings
+      readonly tabs?: readonly TabSummary[]
+      readonly activeTabId?: string | null
+      readonly dialog?: PendingDialogInfo | null
     }
   | { readonly type: 'nav_state'; readonly navState: TabNavState }
   | { readonly type: 'hud_state'; readonly hud: HudState }
   | { readonly type: 'cursor_event'; readonly cursor: CursorEventPayload }
   | { readonly type: 'action_log'; readonly entries: readonly ActionLogEntry[] }
+  | { readonly type: 'tabs_state'; readonly tabs: readonly TabSummary[]; readonly activeTabId: string | null }
+  | { readonly type: 'dialog_state'; readonly dialog: PendingDialogInfo | null }
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }

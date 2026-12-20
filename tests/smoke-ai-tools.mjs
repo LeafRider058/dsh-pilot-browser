@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { apply } from '../lib/index.js'
 import { PILOT_TOOL_NAMES } from '../src/host/pilot-tools.ts'
 import { decodeScreencastFrame, WS_PATH } from '../src/shared/protocol.ts'
+
+const tempDshHome = mkdtempSync(join(tmpdir(), 'dpb-smoke-ai-'))
+process.env.DSH_HOME = tempDshHome
 
 const SEARCH_HTML = `<!doctype html>
 <html>
@@ -39,6 +45,14 @@ const DETAIL_HTML = `<!doctype html>
 </body>
 </html>`
 
+const CAPTCHA_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Just a moment...</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#111827;color:#f9fafb;">
+  <div class="cf-turnstile" style="width:300px;height:65px;">Cloudflare verification</div>
+</body>
+</html>`
+
 const exactRoutes = new Map()
 const upgradeRoutes = new Map()
 const tools = new Map()
@@ -56,9 +70,14 @@ const server = createServer((req, res) => {
     res.end(DETAIL_HTML)
     return
   }
+  if (url.pathname === '/captcha') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(CAPTCHA_HTML)
+    return
+  }
   const route = exactRoutes.get(url.pathname)
   if (route) {
-    void route.handler(req, res)
+    void route.handler(req, res, { kind: 'smoke-test' })
     return
   }
   res.writeHead(404)
@@ -72,7 +91,7 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy()
     return
   }
-  void route.handler(req, socket, head)
+  void route.handler(req, socket, head, { kind: 'smoke-test' })
 })
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -328,6 +347,14 @@ try {
   assert.ok(lateCursors.some((c) => c.action === 'click'), 'expected live click cursor_event')
   assert.ok(lateFrames > 0, 'expected live screencast frames on adopted sidebar')
 
+  // 14. Auto CAPTCHA detection pauses AI and surfaces waiting_human
+  const captchaExec = {
+    signal: new AbortController().signal,
+    agent: { id: 'captcha-session', session: {} },
+  }
+  const captchaRes = await openDef.execute({ url: `${origin}/captcha` }, captchaExec)
+  assert.equal(captchaRes.captchaDetected?.kind, 'cloudflare', 'expected cloudflare captchaDetected')
+
   lateWs.close()
   revealWs.close()
   ws.close()
@@ -339,4 +366,5 @@ try {
     await cleanup()
   }
   await new Promise((resolve) => server.close(resolve))
+  rmSync(tempDshHome, { recursive: true, force: true })
 }

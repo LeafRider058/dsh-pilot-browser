@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const src = join(here, 'src')
 const libDir = join(here, 'lib')
+const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
 
 rmSync(libDir, { recursive: true, force: true })
 mkdirSync(libDir, { recursive: true })
@@ -25,6 +26,9 @@ const hostResult = await build({
   outfile: hostOut,
   absWorkingDir: here,
   external: ['playwright-core', 'ws', '@deepseek-ai/*'],
+  define: {
+    __DPB_VERSION__: JSON.stringify(pkg.version),
+  },
 })
 
 if (hostResult.errors.length > 0 || hostResult.warnings.length > 0) {

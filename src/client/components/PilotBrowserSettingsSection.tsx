@@ -2,15 +2,26 @@
 
 import { useCallback, useEffect, useState, type ReactNode, type SyntheticEvent } from 'react'
 import {
+  COOKIES_PATH,
   DEFAULT_PILOT_SETTINGS,
   INSTALL_BROWSER_PATH,
   SETTINGS_PATH,
   type BrowserDetectResult,
   type BrowserInstallState,
+  type CookieDomainSummary,
   type PilotBrowserSettings,
+  type ProfileMode,
   type SearchEngineId,
   type ViewportMode,
 } from '../../shared/protocol.ts'
+
+interface CookiesApiResponse {
+  readonly profileMode: ProfileMode
+  readonly profileDir: string
+  readonly domains: readonly CookieDomainSummary[]
+  readonly cleared?: number
+  readonly error?: string
+}
 import { ensureStyles } from '../styles.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
 
@@ -29,6 +40,52 @@ export function PilotBrowserSettingsSection(): ReactNode {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<{ readonly kind: 'ok' | 'err'; readonly text: string } | null>(null)
+  const [cookieInfo, setCookieInfo] = useState<CookiesApiResponse | null>(null)
+  const [cookieBusy, setCookieBusy] = useState(false)
+
+  const loadCookies = useCallback(async () => {
+    setCookieBusy(true)
+    try {
+      const res = await fetch(resolveHttpUrl(COOKIES_PATH), { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json().catch(() => null)) as CookiesApiResponse | null
+      if (data && Array.isArray(data.domains)) {
+        setCookieInfo(data)
+      }
+    } catch {
+      // ignore cookie load errors in offline/initial state
+    } finally {
+      setCookieBusy(false)
+    }
+  }, [])
+
+  const handleClearCookies = async (domain?: string): Promise<void> => {
+    setCookieBusy(true)
+    setNotice(null)
+    try {
+      const res = await fetch(resolveHttpUrl(COOKIES_PATH), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(domain ? { domain } : { all: true }),
+      })
+      const data = (await res.json().catch(() => null)) as CookiesApiResponse | null
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+      setCookieInfo((prev) => ({
+        profileMode: prev?.profileMode ?? settings.profileMode,
+        profileDir: prev?.profileDir ?? '',
+        domains: data?.domains ?? [],
+      }))
+      setNotice({
+        kind: 'ok',
+        text: domain ? `已清理 ${domain} 的登录态 (${data?.cleared ?? 0} 条)` : `已清理全部 Cookie (${data?.cleared ?? 0} 条)`,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setNotice({ kind: 'err', text: `清理 Cookie 失败：${msg}` })
+    } finally {
+      setCookieBusy(false)
+    }
+  }
 
   const loadSettings = useCallback(async () => {
     setLoading(true)
@@ -51,7 +108,8 @@ export function PilotBrowserSettingsSection(): ReactNode {
 
   useEffect(() => {
     void loadSettings()
-  }, [loadSettings])
+    void loadCookies()
+  }, [loadSettings, loadCookies])
 
   useEffect(() => {
     if (install?.status !== 'installing') return
@@ -211,6 +269,22 @@ export function PilotBrowserSettingsSection(): ReactNode {
         </label>
 
         <label className="dpb-settings-field">
+          <span className="dpb-settings-label">登录态与 Profile 持久化模式</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.profileMode}
+            onChange={(e) => {
+              const profileMode = e.currentTarget.value as ProfileMode
+              setSettings((s) => ({ ...s, profileMode }))
+            }}
+          >
+            <option value="shared">共享持久化（推荐，重启 DSH 与跨对话保留登录态）</option>
+            <option value="session">按对话隔离持久化（每个对话独立登录态）</option>
+            <option value="ephemeral">无痕临时模式（关闭即清空 Cookie 与缓存）</option>
+          </select>
+        </label>
+
+        <label className="dpb-settings-field">
           <span className="dpb-settings-label">自定义浏览器可执行文件路径（可选）</span>
           <input
             className="dpb-settings-input"
@@ -286,6 +360,53 @@ export function PilotBrowserSettingsSection(): ReactNode {
             }}
           />
         </label>
+      </div>
+
+      <div className="dpb-settings-card">
+        <div className="dpb-settings-row">
+          <div className="dpb-settings-label-col">
+            <span className="dpb-settings-label">登录态与 Cookie 管理</span>
+            <span className="dpb-settings-desc">
+              {cookieInfo?.profileDir ? `存储目录：${cookieInfo.profileDir}` : '点击刷新查看当前活动浏览器的站点 Cookie'}
+            </span>
+          </div>
+          <div className="dpb-cookie-actions">
+            <button
+              type="button"
+              className="dpb-settings-btn"
+              disabled={cookieBusy}
+              onClick={() => void loadCookies()}
+            >
+              刷新
+            </button>
+            <button
+              type="button"
+              className="dpb-settings-btn"
+              disabled={cookieBusy || !cookieInfo?.domains.length}
+              onClick={() => void handleClearCookies()}
+            >
+              清空全部
+            </button>
+          </div>
+        </div>
+        {cookieInfo && cookieInfo.domains.length > 0 && (
+          <div className="dpb-cookie-list">
+            {cookieInfo.domains.slice(0, 12).map((item) => (
+              <div key={item.domain} className="dpb-cookie-row">
+                <span className="dpb-cookie-domain">{item.domain}</span>
+                <span className="dpb-cookie-count">{item.count} 条</span>
+                <button
+                  type="button"
+                  className="dpb-cookie-clear-btn"
+                  disabled={cookieBusy}
+                  onClick={() => void handleClearCookies(item.domain)}
+                >
+                  清除
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {notice && (

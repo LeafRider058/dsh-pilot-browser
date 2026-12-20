@@ -4,7 +4,22 @@ import { raceWithSignal } from './abort-utils.ts'
 import type { AgentStatusTracker } from './agent-status-tracker.ts'
 import type { BrowserSessionManager, ManagedTab } from './browser-session-manager.ts'
 import { capturePageSnapshot, resolveRefTarget } from './dom-snapshot.ts'
+import { detectInterstitialOnPage, type InterstitialDetection } from './interstitial-detect.ts'
 import { aiClick, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
+
+async function maybePauseForCaptcha(
+  manager: BrowserSessionManager,
+  tab: ManagedTab,
+  signal?: AbortSignal,
+): Promise<{ readonly kind: string; readonly reason: string } | undefined> {
+  const captcha: InterstitialDetection = await detectInterstitialOnPage(tab.page, signal)
+  if (!captcha.detected || !captcha.kind || !captcha.reason) return undefined
+  manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
+  tab.pausedByUser = true
+  manager.setHud(tab, 'waiting_human', `检测到人机验证（${captcha.reason}），请完成后点击交回 AI`, 'human')
+  manager.recordAction(tab, 'human', '检测到人机验证，等待用户接管', captcha.reason)
+  return { kind: captcha.kind, reason: captcha.reason }
+}
 
 export interface ToolRunContextLike {
   readonly signal?: AbortSignal
@@ -120,13 +135,35 @@ export function createPilotBrowserTools(
           url: { type: 'string' },
           title: { type: 'string' },
           error: { type: 'string' },
+          captchaDetected: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              kind: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['kind', 'reason'],
+          },
         },
         required: ['tabId', 'url', 'title'],
       },
       render: (_args, val) => {
-        const v = val as { tabId: string; url: string; title: string; error?: string }
+        const v = val as {
+          tabId: string
+          url: string
+          title: string
+          error?: string
+          captchaDetected?: { kind: string; reason: string }
+        }
         if (v.error) return [{ type: 'text', text: `Failed to open ${v.url} (tab ${v.tabId}): ${v.error}` }]
-        return [{ type: 'text', text: `Opened "${v.title}" (${v.url}) in tab ${v.tabId}.` }]
+        const base = `Opened "${v.title}" (${v.url}) in tab ${v.tabId}.`
+        if (v.captchaDetected) {
+          return [{
+            type: 'text',
+            text: `${base}\n[WAITING_HUMAN] 检测到人机验证（${v.captchaDetected.reason}）。已自动暂停 AI 并等待用户在侧边栏手动完成验证，请勿尝试绕过，直接提示用户在侧边浏览器完成验证后点击「交回 AI 继续」。`,
+          }]
+        }
+        return [{ type: 'text', text: base }]
       },
     },
     presentCall: (args) => {
@@ -153,20 +190,24 @@ export function createPilotBrowserTools(
       })
       manager.revealTabOnce(sessionId, tab.tabId, a.url)
       await manager.navigate(tab, a.url, exec.signal)
-      manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
-      manager.emitCursor(tab, {
-        action: 'hover',
-        x: tab.cursorPos.x,
-        y: tab.cursorPos.y,
-        label: 'AI 已就绪',
-        durationMs: 120,
-      })
+      const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+      if (!captchaDetected) {
+        manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        manager.emitCursor(tab, {
+          action: 'hover',
+          x: tab.cursorPos.x,
+          y: tab.cursorPos.y,
+          label: 'AI 已就绪',
+          durationMs: 120,
+        })
+      }
       manager.recordAction(tab, 'navigate', `打开 ${tab.navState.title || a.url}`, tab.navState.url || a.url)
       return {
         tabId: tab.tabId,
         url: tab.navState.url,
         title: tab.navState.title,
         ...(tab.navState.error ? { error: tab.navState.error } : {}),
+        ...(captchaDetected ? { captchaDetected } : {}),
       }
     },
   }
@@ -220,12 +261,18 @@ export function createPilotBrowserTools(
         const snap = await capturePageSnapshot(tab, { maxElements: a.maxElements, signal: exec.signal })
         void tab.screencast.captureSnapshotFrame()
         manager.recordAction(tab, 'snapshot', `观察页面结构 (${snap.elements.length} 个元素)`)
-        manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+        if (!captchaDetected) {
+          manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
+        }
+        const formattedText = captchaDetected
+          ? `[WAITING_HUMAN] 检测到人机验证（${captchaDetected.reason}），请暂停操作并提示用户在侧边浏览器手动完成。\n\n${snap.formattedText}`
+          : snap.formattedText
         return {
           url: snap.url,
           title: snap.title,
           elementCount: snap.elements.length,
-          formattedText: snap.formattedText,
+          formattedText,
         }
       } catch (err) {
         manager.setHud(tab, 'idle', '页面观察失败', 'ai')
@@ -259,12 +306,34 @@ export function createPilotBrowserTools(
           y: { type: 'number' },
           label: { type: 'string' },
           url: { type: 'string' },
+          captchaDetected: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              kind: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['kind', 'reason'],
+          },
         },
         required: ['clicked', 'x', 'y', 'url'],
       },
       render: (_args, val) => {
-        const v = val as { x: number; y: number; label?: string; url: string }
-        return [{ type: 'text', text: `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}` }]
+        const v = val as {
+          x: number
+          y: number
+          label?: string
+          url: string
+          captchaDetected?: { kind: string; reason: string }
+        }
+        const base = `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}`
+        if (v.captchaDetected) {
+          return [{
+            type: 'text',
+            text: `${base}\n[WAITING_HUMAN] 检测到人机验证（${v.captchaDetected.reason}）。已自动暂停 AI 并等待用户在侧边栏手动完成验证，请勿尝试绕过。`,
+          }]
+        }
+        return [{ type: 'text', text: base }]
       },
     },
     presentCall: (args) => {
@@ -296,12 +365,14 @@ export function createPilotBrowserTools(
         signal: exec.signal,
       })
       manager.recordAction(tab, 'click', `点击${target.label ? `「${target.label}」` : ` (${target.x}, ${target.y})`}`)
+      const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
       return {
         clicked: true,
         x: target.x,
         y: target.y,
         ...(target.label ? { label: target.label } : {}),
         url: tab.page.url(),
+        ...(captchaDetected ? { captchaDetected } : {}),
       }
     },
   }

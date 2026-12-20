@@ -1,9 +1,15 @@
 /** Loopback and Origin admission helpers for host routes and WebSocket upgrades. */
 
+import { existsSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+
+export interface ConnectionTrustLike {
+  requestRejection?(req: IncomingMessage): number | undefined
+  admit?(req: IncomingMessage): { readonly rejection?: number }
+}
 
 export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false
@@ -25,7 +31,65 @@ export function parseExtraOrigins(raw: string | undefined): ReadonlySet<string> 
 
 export type LocalAccessResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly status: 403; readonly reason: string }
+  | { readonly ok: false; readonly status: 401 | 403; readonly reason: string }
+
+/**
+ * Verify route / upgrade authorization across both DSH 0.3.x and 0.2.x hosts.
+ * - On DSH 0.3.x (`auth: 'required'`), the host authenticates before invoking our handler
+ *   and passes `peer !== undefined`. NEVER call `connection.admit(req)` when `peer !== undefined`.
+ * - On DSH 0.2.x (`peer === undefined`), fall back to `connection.requestRejection` / `admit`.
+ * - If neither is present, fail closed with 403.
+ */
+export function checkRouteAccess(
+  ctx: { readonly connection?: ConnectionTrustLike },
+  req: IncomingMessage,
+  peer?: unknown,
+): LocalAccessResult {
+  if (peer !== undefined) return { ok: true }
+  const conn = ctx.connection
+  if (typeof conn?.requestRejection === 'function') {
+    const status = conn.requestRejection(req)
+    if (status === undefined) return { ok: true }
+    return {
+      ok: false,
+      status: status === 401 ? 401 : 403,
+      reason: status === 401 ? 'unauthorized' : 'forbidden',
+    }
+  }
+  if (typeof conn?.admit === 'function') {
+    const res = conn.admit(req)
+    if (res?.rejection === undefined) return { ok: true }
+    return {
+      ok: false,
+      status: res.rejection === 401 ? 401 : 403,
+      reason: res.rejection === 401 ? 'unauthorized' : 'forbidden',
+    }
+  }
+  return { ok: false, status: 403, reason: 'dsh authentication required' }
+}
+
+/** Validate a user-supplied custom browser executablePath before saving or launching. */
+export function validateExecutablePath(
+  raw: string,
+): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: true, path: '' }
+  if (/[\0\r\n]/.test(trimmed)) {
+    return { ok: false, reason: '浏览器可执行文件路径包含非法控制字符' }
+  }
+  if (!existsSync(trimmed)) {
+    return { ok: false, reason: `未找到指定的浏览器可执行文件：${trimmed}` }
+  }
+  try {
+    const st = statSync(trimmed)
+    if (!st.isFile()) {
+      return { ok: false, reason: `指定路径不是可执行文件：${trimmed}` }
+    }
+  } catch {
+    return { ok: false, reason: `无法读取指定的浏览器路径：${trimmed}` }
+  }
+  return { ok: true, path: trimmed }
+}
 
 export function checkLocalAccess(
   req: IncomingMessage,

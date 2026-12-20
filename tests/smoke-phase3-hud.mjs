@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { apply } from '../lib/index.js'
 import { WS_PATH } from '../src/shared/protocol.ts'
+
+const tempDshHome = mkdtempSync(join(tmpdir(), 'dpb-smoke-hud-'))
+process.env.DSH_HOME = tempDshHome
 
 const PAGE_HTML = `<!doctype html>
 <html>
@@ -27,7 +33,7 @@ const server = createServer((req, res) => {
   }
   const route = exactRoutes.get(url.pathname)
   if (route) {
-    void route.handler(req, res)
+    void route.handler(req, res, { kind: 'smoke-test' })
     return
   }
   res.writeHead(404)
@@ -41,7 +47,7 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy()
     return
   }
-  void route.handler(req, socket, head)
+  void route.handler(req, socket, head, { kind: 'smoke-test' })
 })
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -194,4 +200,5 @@ try {
     await cleanup()
   }
   await new Promise((resolve) => server.close(resolve))
+  rmSync(tempDshHome, { recursive: true, force: true })
 }

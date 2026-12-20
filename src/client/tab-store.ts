@@ -6,14 +6,19 @@ import {
   type BrowserDetectResult,
   type BrowserInstallState,
   type HudState,
+  type PendingDialogInfo,
   type PilotBrowserSettings,
   type TabNavState,
+  type TabSummary,
 } from '../shared/protocol.ts'
 
 export interface ClientTabSnapshot {
   readonly navState: TabNavState
   readonly hud: HudState
   readonly actionLog: readonly ActionLogEntry[]
+  readonly tabs: readonly TabSummary[]
+  readonly activeTabId: string | null
+  readonly dialog: PendingDialogInfo | null
   readonly connected: boolean
   readonly browser?: BrowserDetectResult
   readonly installState?: BrowserInstallState
@@ -35,6 +40,9 @@ const DEFAULT_SNAPSHOT: ClientTabSnapshot = {
     controlMode: 'human',
   },
   actionLog: [],
+  tabs: [],
+  activeTabId: null,
+  dialog: null,
   connected: false,
   settings: DEFAULT_PILOT_SETTINGS,
 }

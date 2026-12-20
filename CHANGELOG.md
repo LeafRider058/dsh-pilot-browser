@@ -2,6 +2,24 @@
 
 All notable changes to `dsh-pilot-browser` will be documented in this file.
 
+## [0.2.0] - 2026-12-20
+
+### Security
+- **接入 DSH 官方路由与 WebSocket 鉴权**：全部 HTTP API（`status`、`settings`、`cookies`、`install-browser`）与 WebSocket 升级路由由 `auth: 'anonymous'` 收紧为 `auth: 'required'`，通过 `checkRouteAccess` 兼容 DSH 0.3.x `peer` 认证与 0.2.x `connection.requestRejection` / `admit` 校验，缺失认证时 fail-closed 返回 `403`。
+- **校验自定义浏览器路径**：`PUT /api/dsh-pilot-browser/settings` 写入 `executablePath` 前执行路径合法性与文件存在性校验，防止通过配置接口注入非法路径。
+
+### Added
+- **持久化 Profile 与 Cookie 登录态管理**：支持 `shared`（共享持久化，默认）、`session`（按对话隔离持久化）与 `ephemeral`（无痕临时）三档模式；设置页新增「登录态与 Cookie 管理」卡片，支持按域名查看与清理 Cookie。
+- **侧栏内多标签条（Tab Strip）**：支持查看会话全部标签页（含加载与 AI 操控态指示灯）、点击切换、`+` 新建与 `×` 关闭。
+- **智能无缝接管（零人机打架）**：AI 活跃期间画布自动屏蔽被动 `mousemove` 防误触；用户真实点击或滚轮时瞬时触发 `takeover` 暂停 AI 并弹出轻提示。
+- **原生 JS 对话框接管界面**：监听 `page.on('dialog')`，通过磨砂玻璃模态框呈递 `alert` / `confirm` / `prompt` / `beforeunload` 给用户确认或输入。
+- **自动人机验证 / CAPTCHA 探测**：新增 `src/host/interstitial-detect.ts`，识别 Cloudflare Turnstile、reCAPTCHA、hCaptcha、极验、腾讯防水墙、阿里云滑块、易盾等挑战页，命中后自动暂停 AI、切换 `waiting_human` 并在工具结果中明确提示用户接管。
+- **自动阻止视频未交互自动播放**：启动参数加入 `--autoplay-policy=document-user-activation-required`。
+
+### Fixed
+- **保留 `window.opener` 以修复 OAuth 弹窗登录**：`page.on('popup')` 改为将弹窗接管为受管新标签页并自动切换焦点，不再粗暴关闭弹窗。
+- **消除状态接口版本号硬编码**：构建脚本 `build.mjs` 从 `package.json` 注入 `__DPB_VERSION__`。
+
 ## [0.1.2] - 2026-12-19
 
 ### Added

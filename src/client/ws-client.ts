@@ -13,7 +13,9 @@ import {
   type KeyEventKind,
   type MouseActionKind,
   type MouseButtonKind,
+  type PendingDialogInfo,
   type PilotBrowserSettings,
+  type TabSummary,
 } from '../shared/protocol.ts'
 import { resolveWsUrl } from './transport-url.ts'
 
@@ -30,6 +32,8 @@ export interface WsClientCallbacks {
   readonly onHudState: (msg: Extract<HostMessage, { type: 'hud_state' }>) => void
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
+  readonly onTabsState?: (tabs: readonly TabSummary[], activeTabId: string | null) => void
+  readonly onDialogState?: (dialog: PendingDialogInfo | null) => void
   readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
   readonly onSettingsUpdated?: (settings: PilotBrowserSettings) => void
   readonly onHostError: (message: string) => void
@@ -102,6 +106,8 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'hud_state') this.cb.onHudState(msg)
           else if (msg.type === 'cursor_event') this.cb.onCursorEvent?.(msg.cursor)
           else if (msg.type === 'action_log') this.cb.onActionLog?.(msg.entries)
+          else if (msg.type === 'tabs_state') this.cb.onTabsState?.(msg.tabs, msg.activeTabId)
+          else if (msg.type === 'dialog_state') this.cb.onDialogState?.(msg.dialog)
           else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
           else if (msg.type === 'settings_updated') this.cb.onSettingsUpdated?.(msg.settings)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
@@ -245,6 +251,22 @@ export class PilotBrowserWsClient {
 
   resumeAi(note?: string): void {
     this.send({ type: 'resume_ai', ...(note ? { note } : {}) })
+  }
+
+  newTab(url?: string): void {
+    this.send({ type: 'new_tab', ...(url ? { url } : {}) })
+  }
+
+  switchTab(tabId: string): void {
+    this.send({ type: 'switch_tab', tabId })
+  }
+
+  closeTab(tabId?: string): void {
+    this.send({ type: 'close_tab', ...(tabId ? { tabId } : {}) })
+  }
+
+  respondDialog(dialogId: string, accept: boolean, promptText?: string): void {
+    this.send({ type: 'dialog_action', dialogId, accept, ...(promptText !== undefined ? { promptText } : {}) })
   }
 
   dispose(): void {

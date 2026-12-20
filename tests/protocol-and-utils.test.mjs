@@ -18,7 +18,8 @@ import { dispatchKeyEvent } from '../src/host/input-bridge.ts'
 import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
-import { checkLocalAccess } from '../src/host/local-auth.ts'
+import { checkLocalAccess, checkRouteAccess, validateExecutablePath } from '../src/host/local-auth.ts'
+import { classifyInterstitialSignals } from '../src/host/interstitial-detect.ts'
 import { SettingsStore } from '../src/host/settings-store.ts'
 import { abortReasonOf, raceWithSignal } from '../src/host/abort-utils.ts'
 import { resolveHttpUrl, resolveWsUrl } from '../src/client/transport-url.ts'
@@ -347,6 +348,101 @@ test('checkLocalAccess admits DSH Desktop dsh-app://app and rejects foreign orig
   assert.equal(checkLocalAccess(mkReq('https://evil.example')).ok, false)
 })
 
+test('checkRouteAccess enforces DSH 0.3.x peer trust, 0.2.x connection fallback, and fails closed', () => {
+  const req = { socket: { remoteAddress: '127.0.0.1' }, headers: {} }
+  // 0.3.x host passes authenticated peer -> MUST trust immediately without calling admit()
+  let admitCalled = false
+  const ctx03 = { connection: { admit: () => { admitCalled = true; throw new Error('should not be called') } } }
+  assert.equal(checkRouteAccess(ctx03, req, { kind: 'user' }).ok, true)
+  assert.equal(admitCalled, false)
+
+  // 0.2.x host with no peer -> uses requestRejection / admit
+  assert.equal(checkRouteAccess({ connection: { requestRejection: () => undefined } }, req).ok, true)
+  assert.equal(checkRouteAccess({ connection: { requestRejection: () => 401 } }, req).status, 401)
+  assert.equal(checkRouteAccess({ connection: { admit: () => ({ rejection: 403 }) } }, req).status, 403)
+  assert.equal(checkRouteAccess({ connection: { admit: () => ({}) } }, req).ok, true)
+
+  // No peer and no connection trust service -> fail closed 403
+  assert.deepEqual(checkRouteAccess({}, req), { ok: false, status: 403, reason: 'dsh authentication required' })
+})
+
+test('validateExecutablePath allows empty, rejects non-existent/control chars, accepts real file', () => {
+  assert.deepEqual(validateExecutablePath(''), { ok: true, path: '' })
+  assert.deepEqual(validateExecutablePath('   '), { ok: true, path: '' })
+  assert.equal(validateExecutablePath('bad\npath').ok, false)
+  assert.equal(validateExecutablePath('Z:/definitely-missing-browser-12345.exe').ok, false)
+  assert.equal(validateExecutablePath(process.execPath).ok, true)
+})
+
+test('classifyInterstitialSignals detects common CAPTCHAs without false-positiving on normal pages', () => {
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Just a moment...',
+      bodyTextLen: 120,
+      bodySample: 'Checking your browser before accessing',
+      visibleIframes: [],
+      matchedWidgets: [],
+    }).kind,
+    'cloudflare',
+  )
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Login',
+      bodyTextLen: 200,
+      bodySample: '',
+      visibleIframes: ['https://www.google.com/recaptcha/api2/bframe?k=1'],
+      matchedWidgets: [],
+    }).kind,
+    'recaptcha',
+  )
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Sign in',
+      bodyTextLen: 180,
+      bodySample: '',
+      visibleIframes: ['https://newassets.hcaptcha.com/captcha/v1/challenge'],
+      matchedWidgets: [],
+    }).kind,
+    'hcaptcha',
+  )
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Test',
+      bodyTextLen: 300,
+      bodySample: '',
+      visibleIframes: [],
+      matchedWidgets: ['geetest'],
+    }).kind,
+    'geetest',
+  )
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Test',
+      bodyTextLen: 300,
+      bodySample: '',
+      visibleIframes: [],
+      matchedWidgets: ['tcaptcha'],
+    }).kind,
+    'tencent_captcha',
+  )
+  assert.equal(
+    classifyInterstitialSignals({
+      url: 'https://example.com',
+      title: 'Normal Documentation',
+      bodyTextLen: 4800,
+      bodySample: 'How to solve captcha issues in automated testing...',
+      visibleIframes: ['https://www.google.com/recaptcha/api2/anchor?size=invisible'],
+      matchedWidgets: ['g-recaptcha'],
+    }).detected,
+    false,
+  )
+})
+
 test('SettingsStore persists, clamps, and resets settings cleanly', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dpb-settings-'))
   try {
@@ -354,27 +450,32 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     const store = new SettingsStore(file)
     assert.equal(store.get().homepage, 'https://www.bing.com')
     assert.equal(store.get().viewportMode, 'desktop')
+    assert.equal(store.get().profileMode, 'shared')
     const updated = store.update({
       homepage: 'github.com',
       searchEngine: 'google',
       viewportMode: 'responsive',
+      profileMode: 'session',
       screencastQuality: 120,
       showVirtualCursor: false,
     })
     assert.equal(updated.homepage, 'https://github.com/')
     assert.equal(updated.searchEngine, 'google')
     assert.equal(updated.viewportMode, 'responsive')
+    assert.equal(updated.profileMode, 'session')
     assert.equal(updated.screencastQuality, 95)
     assert.equal(updated.showVirtualCursor, false)
 
     const reloaded = new SettingsStore(file)
     assert.equal(reloaded.get().homepage, 'https://github.com/')
     assert.equal(reloaded.get().viewportMode, 'responsive')
+    assert.equal(reloaded.get().profileMode, 'session')
     assert.equal(reloaded.get().screencastQuality, 95)
 
     const reset = reloaded.reset()
     assert.equal(reset.homepage, 'https://www.bing.com/')
     assert.equal(reset.viewportMode, 'desktop')
+    assert.equal(reset.profileMode, 'shared')
     assert.equal(reset.showVirtualCursor, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -502,7 +603,11 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
     const nextVal = isRange
       ? '90'
       : isSelect
-        ? (h.props.value === 'desktop' ? 'responsive' : 'baidu')
+        ? (h.props.value === 'desktop'
+            ? 'responsive'
+            : h.props.value === 'shared'
+              ? 'session'
+              : 'baidu')
         : 'https://example.org'
     const ev = {
       currentTarget: isCheckbox ? { checked: false } : { value: nextVal },
@@ -523,6 +628,7 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
   assert.equal(settingsState.homepage, 'https://example.org')
   assert.equal(settingsState.searchEngine, 'baidu')
   assert.equal(settingsState.viewportMode, 'responsive')
+  assert.equal(settingsState.profileMode, 'session')
   assert.equal(settingsState.screencastQuality, 90)
   assert.equal(settingsState.showVirtualCursor, false)
   assert.equal(settingsState.showStatusHud, false)

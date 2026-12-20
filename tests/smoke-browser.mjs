@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { apply } from '../lib/index.js'
-import { decodeScreencastFrame, SETTINGS_PATH, STATUS_PATH, WS_PATH } from '../src/shared/protocol.ts'
+import { COOKIES_PATH, decodeScreencastFrame, SETTINGS_PATH, STATUS_PATH, WS_PATH } from '../src/shared/protocol.ts'
+
+const tempDshHome = mkdtempSync(join(tmpdir(), 'dpb-smoke-browser-'))
+process.env.DSH_HOME = tempDshHome
 
 function waitFor(predicate, timeoutMs = 15_000, label = 'condition') {
   return new Promise((resolve, reject) => {
@@ -32,7 +38,10 @@ const PAGE1_HTML = `<!doctype html>
   <button id="btn" style="position:fixed;left:40px;top:40px;width:160px;height:48px;font-size:16px;">Click Me</button>
   <input id="inp" style="position:fixed;left:40px;top:110px;width:240px;height:36px;font-size:16px;" />
   <a id="next" href="/page2" style="position:fixed;left:40px;top:170px;color:#60a5fa;">Go Page 2</a>
+  <button id="open-pop" style="position:fixed;left:40px;top:210px;" onclick="window.open('/popup', '_blank')">Open Popup</button>
+  <button id="ask-confirm" style="position:fixed;left:180px;top:210px;" onclick="document.title='Confirmed:'+window.confirm('Proceed?')">Confirm</button>
   <script>
+    document.cookie = 'dpb_smoke=1; path=/';
     let count = 0;
     const btn = document.getElementById('btn');
     const inp = document.getElementById('inp');
@@ -41,6 +50,18 @@ const PAGE1_HTML = `<!doctype html>
     }
     btn.addEventListener('click', () => { count += 1; updateTitle(); });
     inp.addEventListener('input', () => { updateTitle(); });
+  </script>
+</body>
+</html>`
+
+const POPUP_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Popup Page</title></head>
+<body style="margin:0;padding:24px;background:#0f172a;color:#fff;">
+  <h1 id="pop-status">checking</h1>
+  <script>
+    document.getElementById('pop-status').textContent = window.opener ? 'has-opener' : 'no-opener';
+    if (window.opener) document.title = 'Popup Has Opener';
   </script>
 </body>
 </html>`
@@ -63,9 +84,15 @@ const server = createServer((req, res) => {
     res.end(PAGE2_HTML)
     return
   }
+  if (url.pathname === '/popup') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(POPUP_HTML)
+    return
+  }
   const route = exactRoutes.get(url.pathname)
   if (route) {
-    void route.handler(req, res)
+    const peer = req.headers['x-test-unauth'] ? undefined : { kind: 'smoke-test' }
+    void route.handler(req, res, peer)
     return
   }
   res.writeHead(404)
@@ -79,7 +106,7 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy()
     return
   }
-  void route.handler(req, socket, head)
+  void route.handler(req, socket, head, { kind: 'smoke-test' })
 })
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -107,11 +134,15 @@ const ctx = {
 apply(ctx)
 
 try {
-  // 1. Check /api/dsh-pilot-browser/status
+  // 1. Check auth enforcement (missing peer -> 403) and /api/dsh-pilot-browser/status
+  const unauthRes = await fetch(`${origin}${STATUS_PATH}`, { headers: { 'x-test-unauth': '1' } })
+  assert.equal(unauthRes.status, 403, 'expected unauthenticated status request to be rejected with 403')
+
   const statusRes = await fetch(`${origin}${STATUS_PATH}`)
   assert.equal(statusRes.status, 200)
   const statusJson = await statusRes.json()
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
+  assert.equal(statusJson.version, '0.2.0', 'expected status version to match package.json via __DPB_VERSION__')
   console.log(`[smoke] detected browser: ${statusJson.browser.source} (${statusJson.browser.executablePath})`)
 
   // 1b. Check GET & PUT /api/dsh-pilot-browser/settings
@@ -128,6 +159,8 @@ try {
 
   let attachedMsg = null
   let lastNav = null
+  let lastTabsState = null
+  let lastDialog = null
   const frames = []
 
   ws.on('message', (data, isBinary) => {
@@ -140,8 +173,13 @@ try {
       return
     }
     const msg = JSON.parse(data.toString('utf8'))
-    if (msg.type === 'attached') attachedMsg = msg
+    if (msg.type === 'attached') {
+      attachedMsg = msg
+      lastNav = msg.navState
+    }
     if (msg.type === 'nav_state') lastNav = msg.navState
+    if (msg.type === 'tabs_state') lastTabsState = msg
+    if (msg.type === 'dialog_state') lastDialog = msg.dialog
   })
 
   await new Promise((resolve, reject) => {
@@ -196,11 +234,55 @@ try {
   ws.send(JSON.stringify({ type: 'go_forward' }))
   await waitFor(() => lastNav?.url?.endsWith('/page2'), 15_000, 'go_forward to page2')
 
+  // 5. Verify cookies API lists and clears cookies set by /page1
+  const cookiesGet = await fetch(`${origin}${COOKIES_PATH}`)
+  assert.equal(cookiesGet.status, 200)
+  const cookiesJson = await cookiesGet.json()
+  assert.ok(cookiesJson.domains.some((d) => d.domain === '127.0.0.1'), 'expected 127.0.0.1 cookie domain')
+  const cookiesClear = await fetch(`${origin}${COOKIES_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ domain: '127.0.0.1' }),
+  })
+  assert.equal(cookiesClear.status, 200)
+  const clearedJson = await cookiesClear.json()
+  assert.ok(clearedJson.cleared >= 1, 'expected at least 1 cookie cleared')
+
+  // 6. Verify new_tab / switch_tab / close_tab & tabs_state
+  ws.send(JSON.stringify({ type: 'new_tab', url: `${origin}/page1` }))
+  await waitFor(() => (lastTabsState?.tabs?.length ?? 0) >= 2, 15_000, 'new_tab tabs_state')
+  const secondTabId = lastTabsState.activeTabId
+  assert.ok(secondTabId && secondTabId !== 'smoke-tab-1')
+  ws.send(JSON.stringify({ type: 'switch_tab', tabId: 'smoke-tab-1' }))
+  await waitFor(() => lastTabsState?.activeTabId === 'smoke-tab-1', 10_000, 'switch_tab back')
+  ws.send(JSON.stringify({ type: 'close_tab', tabId: secondTabId }))
+  await waitFor(() => lastTabsState?.tabs?.length === 1, 10_000, 'close_tab second tab')
+
+  // 7. Verify popup opens as a managed tab preserving window.opener
+  ws.send(JSON.stringify({ type: 'navigate', url: `${origin}/page1` }))
+  await waitFor(() => lastNav?.url?.endsWith('/page1'), 15_000, 'reload page1 for popup')
+  ws.send(JSON.stringify({ type: 'mouse', action: 'down', x: 80, y: 222, button: 'left', clickCount: 1 }))
+  ws.send(JSON.stringify({ type: 'mouse', action: 'up', x: 80, y: 222, button: 'left', clickCount: 1 }))
+  await waitFor(() => (lastTabsState?.tabs?.length ?? 0) >= 2, 15_000, 'popup adopted as tab')
+  await waitFor(() => lastNav?.title === 'Popup Has Opener', 15_000, 'popup preserved window.opener')
+  const popupTabId = lastTabsState.activeTabId
+  ws.send(JSON.stringify({ type: 'close_tab', tabId: popupTabId }))
+  await waitFor(() => lastTabsState?.activeTabId === 'smoke-tab-1', 10_000, 'focus returned to opener tab')
+
+  // 8. Verify native JS confirm() dialog emits dialog_state and resolves via dialog_action
+  ws.send(JSON.stringify({ type: 'mouse', action: 'down', x: 210, y: 222, button: 'left', clickCount: 1 }))
+  ws.send(JSON.stringify({ type: 'mouse', action: 'up', x: 210, y: 222, button: 'left', clickCount: 1 }))
+  await waitFor(() => lastDialog?.type === 'confirm' && lastDialog?.message === 'Proceed?', 10_000, 'dialog_state confirm')
+  ws.send(JSON.stringify({ type: 'dialog_action', dialogId: lastDialog.id, accept: true }))
+  await waitFor(() => lastDialog === null, 10_000, 'dialog cleared')
+  await waitFor(() => lastNav?.title === 'Confirmed:true', 10_000, 'confirm accepted title')
+
   ws.close()
-  console.log('[smoke] ALL CHECKS PASSED: status, WS attach, JPEG screencast, mouse/IME input, back/forward')
+  console.log('[smoke] ALL CHECKS PASSED: auth, cookies, tabstrip, popup opener, dialogs, screencast, IME, back/forward')
 } finally {
   for (const cleanup of effectCleanups) {
     await cleanup()
   }
   await new Promise((resolve) => server.close(resolve))
+  rmSync(tempDshHome, { recursive: true, force: true })
 }

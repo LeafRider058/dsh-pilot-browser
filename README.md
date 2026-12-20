@@ -1,6 +1,6 @@
 # dsh-pilot-browser
 
-> ![Version](https://img.shields.io/badge/version-v0.1.2-brightgreen)
+> ![Version](https://img.shields.io/badge/version-v0.2.0-brightgreen)
 > ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 > ![Target: DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.1%20(0.3.0--rc.4)-purple)
 > ![Node.js](https://img.shields.io/badge/node-%3E%3D22-blue)
@@ -14,7 +14,9 @@
 - **任意网页无限制打开**：基于真实 Chromium 内核（CDP Screencast 实时串流 + Canvas 交互画布），彻底摆脱内置 `<iframe>` 受 `X-Frame-Options` / `CSP frame-ancestors` 拦截的限制，GitHub、Google、Bilibili、知乎及各类本地站点均可流畅嵌入右侧边栏。
 - **独立虚拟鼠标，零焦点抢占**：AI 在后台独立的 `BrowserContext` 中通过虚拟指针完成移动、悬停、点击、输入和滚动，完全不占用宿主机物理鼠标与键盘焦点；前端以 **60fps 三次贝塞尔曲线**呈现虚拟指针、目标元素聚焦框与点击波纹涟漪。
 - **Antigravity 风格实时交互状态 HUD**：`AgentStatusTracker` 深度接入 DSH Agent 生命周期事件流，在视口上实时呈现**“正在深度思考…”、“正在观察页面结构…”、“正在点击 [按钮]…”、“等待您接管操作…”**等流光呼吸边框、磨砂玻璃状态胶囊与可折叠迷你动作轨迹。
-- **一键人机无缝接管（Human-in-the-loop）**：遇到登录鉴权、验证码（CAPTCHA）或敏感支付确认时主动呼唤用户；用户直接在侧边栏画布内点击/输入（支持中文 IME），完成后点击“交回 AI 继续”自动续接任务。
+- **一键人机无缝接管（Human-in-the-loop）**：遇到登录鉴权、验证码（CAPTCHA，自动探测 Cloudflare / reCAPTCHA / hCaptcha / 极验 / 腾讯防水墙 / 阿里云滑块 / 易盾等）或原生 JS 弹窗时主动呼唤用户；AI 运行时用户点击/滚轮即自动无缝接管，完成后点击“交回 AI 继续”自动续接任务。
+- **持久化 Profile 与多标签条**：默认共享持久化 Chromium Profile（支持设置页切换共享 / 按对话隔离 / 无痕临时，并支持按域名查看与清理 Cookie）；侧栏顶部内置多标签条，支持 `+` 新建、切换、关闭，且完整保留 OAuth `window.opener` 弹窗通信链。
+- **DSH 原生安全鉴权**：全部 HTTP / WebSocket 路由声明 `auth: 'required'`，兼容 DSH 0.3.x `peer` 校验与 0.2.x `connection` 信任检查，拒绝未授权跨站访问。
 - **零门槛内核探测与安装**：依赖轻量的 `playwright-core`，启动时自动探测本机 Chrome / Edge / Chromium；未检测到时支持侧边栏一键下载 Chromium 并实时显示进度条。
 
 ---

@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
+  COOKIES_PATH,
   INSTALL_BROWSER_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
@@ -16,9 +17,16 @@ import { AgentStatusTracker, type AgentEventBusLike } from './agent-status-track
 import { BrowserInstaller } from './browser-installer.ts'
 import { BrowserSessionManager, type ManagedTab } from './browser-session-manager.ts'
 import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './input-bridge.ts'
-import { checkLocalAccess, parseExtraOrigins, refuseUpgrade } from './local-auth.ts'
+import {
+  checkRouteAccess,
+  refuseUpgrade,
+  validateExecutablePath,
+  type ConnectionTrustLike,
+} from './local-auth.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
 import { SettingsStore } from './settings-store.ts'
+
+declare const __DPB_VERSION__: string | undefined
 
 export const name = 'pilot-browser'
 export const inject = ['webServer']
@@ -27,18 +35,19 @@ export interface HostWebServerLike {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
-    auth?: 'anonymous' | 'required' | 'deny'
+    auth?: 'required' | 'optional' | 'none' | 'anonymous' | 'deny'
     handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>
   }): () => void
   registerUpgrade(route: {
     path: string
-    auth?: 'anonymous' | 'required' | 'deny'
+    auth?: 'required' | 'optional' | 'none' | 'anonymous' | 'deny'
     handler: (req: IncomingMessage, socket: Duplex, head: Buffer, peer?: unknown) => void | Promise<void>
   }): () => void
 }
 
 export interface HostContextLike extends AgentEventBusLike {
   webServer: HostWebServerLike
+  connection?: ConnectionTrustLike
   tools?: ToolRegistryLike
   browserUse?: {
     register?(name: string): () => void | Promise<void>
@@ -89,10 +98,10 @@ export function apply(ctx: HostContextLike): void {
   })
   const tracker = new AgentStatusTracker(manager)
   const disposeTracker = tracker.attach(ctx)
-  const allowedOrigins = parseExtraOrigins(process.env.DSH_PILOT_BROWSER_ALLOWED_ORIGINS)
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD })
   const alive = new WeakMap<WebSocket, boolean>()
   const sessionSubscribers = new Map<string, Set<WebSocket>>()
+  const sessionViewers = new Map<string, Set<WebSocket>>()
   const revealSubscribers = new Set<WebSocket>()
   const pendingReveals = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url?: string }>()
   const followActiveBySession = new Map<string, Set<{ readonly ws: WebSocket; readonly rebind: (tab: ManagedTab) => void }>>()
@@ -148,6 +157,15 @@ export function apply(ctx: HostContextLike): void {
     }
   }
 
+  manager.onTabsChanged = (sessionId, tabs, activeTabId) => {
+    const viewers = sessionViewers.get(sessionId)
+    if (!viewers || viewers.size === 0) return
+    const payload: HostMessage = { type: 'tabs_state', tabs, activeTabId }
+    for (const sock of viewers) {
+      sendJson(sock, payload)
+    }
+  }
+
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {
       if (alive.get(client) === false) {
@@ -166,9 +184,32 @@ export function apply(ctx: HostContextLike): void {
     })
 
     let boundTab: ManagedTab | null = null
+    let boundSessionId: string | null = null
     let disposeTabListener: (() => void) | null = null
     let subscribedSession: string | null = null
     let followEntry: { sessionId: string; entry: { readonly ws: WebSocket; readonly rebind: (tab: ManagedTab) => void } } | null = null
+
+    const unregisterSessionViewer = (): void => {
+      if (!boundSessionId) return
+      const set = sessionViewers.get(boundSessionId)
+      if (set) {
+        set.delete(ws)
+        if (set.size === 0) sessionViewers.delete(boundSessionId)
+      }
+      boundSessionId = null
+    }
+
+    const registerSessionViewer = (sessionId: string): void => {
+      if (boundSessionId === sessionId) return
+      unregisterSessionViewer()
+      boundSessionId = sessionId
+      let set = sessionViewers.get(sessionId)
+      if (!set) {
+        set = new Set()
+        sessionViewers.set(sessionId, set)
+      }
+      set.add(ws)
+    }
 
     const unregisterFollow = (): void => {
       if (!followEntry) return
@@ -236,15 +277,16 @@ export function apply(ctx: HostContextLike): void {
         onActionLog: (entries) => {
           sendJson(ws, { type: 'action_log', entries })
         },
+        onDialogState: (dialog) => {
+          sendJson(ws, { type: 'dialog_state', dialog })
+        },
       })
     }
 
-    const rebindToActiveTab = (tab: ManagedTab): void => {
-      if (boundTab?.key === tab.key) return
-      bindToTab(tab)
+    const sendAttached = (sessionId: string, tab: ManagedTab): void => {
       sendJson(ws, {
         type: 'attached',
-        sessionId: tab.sessionId,
+        sessionId,
         tabId: tab.tabId,
         navState: tab.navState,
         hud: tab.hud,
@@ -252,7 +294,17 @@ export function apply(ctx: HostContextLike): void {
         browser: manager.detectBrowser(),
         actionLog: tab.actionLog,
         settings: settingsStore.get(),
+        tabs: manager.listTabSummaries(sessionId),
+        activeTabId: manager.getActiveTab(sessionId)?.tabId ?? tab.tabId,
+        dialog: tab.pendingDialog?.info ?? null,
       })
+    }
+
+    const rebindToActiveTab = (tab: ManagedTab): void => {
+      if (boundTab?.key === tab.key) return
+      registerSessionViewer(tab.sessionId)
+      bindToTab(tab)
+      sendAttached(tab.sessionId, tab)
       void syncTabVisibility(tab).then(() => tab.screencast.captureSnapshotFrame())
     }
 
@@ -323,6 +375,7 @@ export function apply(ctx: HostContextLike): void {
               },
             })
             bindToTab(tab)
+            registerSessionViewer(msg.sessionId)
             if (msg.followActive !== false) {
               const entry = { ws, rebind: rebindToActiveTab }
               let set = followActiveBySession.get(msg.sessionId)
@@ -333,17 +386,7 @@ export function apply(ctx: HostContextLike): void {
               set.add(entry)
               followEntry = { sessionId: msg.sessionId, entry }
             }
-            sendJson(ws, {
-              type: 'attached',
-              sessionId: msg.sessionId,
-              tabId: tab.tabId,
-              navState: tab.navState,
-              hud: tab.hud,
-              ...(tab.lastCursor ? { cursor: tab.lastCursor } : {}),
-              browser: manager.detectBrowser(),
-              actionLog: tab.actionLog,
-              settings: settingsStore.get(),
-            })
+            sendAttached(msg.sessionId, tab)
             const targetUrl = msg.initialUrl || (!tab.navState.url ? settingsStore.get().homepage : '')
             if (!adopted && targetUrl && !tab.navState.url) {
               await manager.navigate(tab, targetUrl)
@@ -406,9 +449,37 @@ export function apply(ctx: HostContextLike): void {
             case 'resume_ai':
               tracker.handbackToAgent(tab.sessionId, tab, msg.note)
               break
-            case 'close_tab':
-              await manager.closeTab(tab.sessionId, tab.tabId)
-              detachCurrent()
+            case 'new_tab': {
+              const created = await manager.createNewTab(
+                tab.sessionId,
+                msg.url ?? (settingsStore.get().homepage || undefined),
+                tab.viewport,
+              )
+              rebindToActiveTab(created)
+              break
+            }
+            case 'switch_tab': {
+              const next = manager.setActiveTab(tab.sessionId, msg.tabId)
+              if (next) rebindToActiveTab(next)
+              break
+            }
+            case 'close_tab': {
+              const targetId = msg.tabId || tab.tabId
+              const sessionId = tab.sessionId
+              const closingBound = targetId === tab.tabId
+              await manager.closeTab(sessionId, targetId)
+              if (closingBound) {
+                const fallback = manager.getActiveTab(sessionId)
+                if (fallback) {
+                  rebindToActiveTab(fallback)
+                } else {
+                  detachCurrent()
+                }
+              }
+              break
+            }
+            case 'dialog_action':
+              await manager.resolveDialog(tab, msg.dialogId, msg.accept, msg.promptText)
               break
           }
         } catch (err) {
@@ -420,24 +491,28 @@ export function apply(ctx: HostContextLike): void {
 
     ws.on('close', () => {
       revealSubscribers.delete(ws)
+      unregisterSessionViewer()
       unregisterFollow()
       unsubscribeSession()
       detachCurrent()
     })
     ws.on('error', () => {
       revealSubscribers.delete(ws)
+      unregisterSessionViewer()
       unregisterFollow()
       unsubscribeSession()
       detachCurrent()
     })
   })
 
+  const pkgVersion = typeof __DPB_VERSION__ === 'string' ? __DPB_VERSION__ : '0.2.0'
+
   const disposeStatus = ctx.webServer.register({
     kind: 'exact',
     path: STATUS_PATH,
-    auth: 'anonymous',
-    handler: (req, res) => {
-      const access = checkLocalAccess(req, allowedOrigins)
+    auth: 'required',
+    handler: (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
       if (!access.ok) {
         res.writeHead(access.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: access.reason }))
@@ -445,8 +520,8 @@ export function apply(ctx: HostContextLike): void {
       }
       const payload = {
         plugin: name,
-        version: '0.1.2',
-        phase: 4,
+        version: pkgVersion,
+        phase: 5,
         toolsCount: PILOT_TOOL_NAMES.length,
         browser: manager.detectBrowser(),
         install: installer.getState(),
@@ -464,9 +539,9 @@ export function apply(ctx: HostContextLike): void {
   const disposeSettingsRoute = ctx.webServer.register({
     kind: 'exact',
     path: SETTINGS_PATH,
-    auth: 'anonymous',
-    handler: async (req, res) => {
-      const access = checkLocalAccess(req, allowedOrigins)
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
       if (!access.ok) {
         res.writeHead(access.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: access.reason }))
@@ -475,6 +550,15 @@ export function apply(ctx: HostContextLike): void {
       if (req.method === 'PUT' || req.method === 'POST') {
         try {
           const body = await readJsonBody(req)
+          if (typeof body.executablePath === 'string') {
+            const check = validateExecutablePath(body.executablePath)
+            if (!check.ok) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ error: check.reason }))
+              return
+            }
+            body.executablePath = check.path
+          }
           const next = body.reset === true
             ? settingsStore.reset()
             : settingsStore.update(body as Partial<PilotBrowserSettings>)
@@ -502,12 +586,56 @@ export function apply(ctx: HostContextLike): void {
     },
   })
 
+  const disposeCookiesRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: COOKIES_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      if (req.method === 'POST' || req.method === 'DELETE') {
+        try {
+          const body = await readJsonBody(req)
+          const domain = typeof body.domain === 'string' && body.domain.trim().length > 0
+            ? body.domain.trim()
+            : undefined
+          const result = await manager.clearCookies(body.all === true ? undefined : domain)
+          const domains = await manager.listCookieDomains()
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify({ cleared: result.cleared, domains }))
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: message }))
+        }
+        return
+      }
+      const domains = await manager.listCookieDomains()
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(JSON.stringify({
+        profileMode: settingsStore.get().profileMode,
+        profileDir: manager.getProfileDir(),
+        domains,
+      }))
+    },
+  })
+
   const disposeInstallRoute = ctx.webServer.register({
     kind: 'exact',
     path: INSTALL_BROWSER_PATH,
-    auth: 'anonymous',
-    handler: (req, res) => {
-      const access = checkLocalAccess(req, allowedOrigins)
+    auth: 'required',
+    handler: (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
       if (!access.ok) {
         res.writeHead(access.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: access.reason }))
@@ -532,9 +660,9 @@ export function apply(ctx: HostContextLike): void {
 
   const disposeUpgrade = ctx.webServer.registerUpgrade({
     path: WS_PATH,
-    auth: 'anonymous',
-    handler: (req, socket, head) => {
-      const access = checkLocalAccess(req, allowedOrigins)
+    auth: 'required',
+    handler: (req, socket, head, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
       if (!access.ok) {
         refuseUpgrade(socket, access.status, access.reason)
         return
@@ -580,11 +708,13 @@ export function apply(ctx: HostContextLike): void {
     disposeTools?.()
     disposeTools = null
     sessionSubscribers.clear()
+    sessionViewers.clear()
     revealSubscribers.clear()
     pendingReveals.clear()
     followActiveBySession.clear()
     activeTabViewers.clear()
     disposeUpgrade()
+    disposeCookiesRoute()
     disposeSettingsRoute()
     disposeInstallRoute()
     disposeStatus()

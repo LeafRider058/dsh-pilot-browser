@@ -6,16 +6,28 @@ import { dirname, join } from 'node:path'
 import {
   DEFAULT_PILOT_SETTINGS,
   type PilotBrowserSettings,
+  type ProfileMode,
   type SearchEngineId,
   type ViewportMode,
 } from '../shared/protocol.ts'
 
 const VALID_SEARCH_ENGINES = new Set<SearchEngineId>(['bing', 'google', 'baidu', 'duckduckgo'])
 const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive'])
+const VALID_PROFILE_MODES = new Set<ProfileMode>(['shared', 'session', 'ephemeral'])
 
 export function defaultSettingsFilePath(): string {
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   return join(dshHome, 'pilot-browser', 'settings.json')
+}
+
+export function defaultProfileRootDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'profiles')
+}
+
+export function sanitizeProfileSegment(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64)
+  return cleaned.length > 0 ? cleaned : 'default'
 }
 
 function sanitizeHomepage(raw: unknown, fallback: string): string {
@@ -48,6 +60,11 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       ? (obj.viewportMode as ViewportMode)
       : base.viewportMode
 
+  const profileMode =
+    typeof obj.profileMode === 'string' && VALID_PROFILE_MODES.has(obj.profileMode as ProfileMode)
+      ? (obj.profileMode as ProfileMode)
+      : base.profileMode
+
   const qualityRaw = typeof obj.screencastQuality === 'number' ? obj.screencastQuality : base.screencastQuality
   const screencastQuality = Number.isFinite(qualityRaw)
     ? Math.max(50, Math.min(95, Math.round(qualityRaw)))
@@ -57,6 +74,7 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
     homepage: obj.homepage !== undefined ? sanitizeHomepage(obj.homepage, base.homepage) : base.homepage,
     searchEngine,
     viewportMode,
+    profileMode,
     executablePath: typeof obj.executablePath === 'string' ? obj.executablePath.trim() : base.executablePath,
     proxyServer: typeof obj.proxyServer === 'string' ? obj.proxyServer.trim() : base.proxyServer,
     screencastQuality,
