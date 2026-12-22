@@ -23,7 +23,7 @@ import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import type { BookmarksHistoryStore } from './bookmarks-history-store.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
-import type { SnapshotRefTarget } from './dom-snapshot.ts'
+import type { LastSnapshotState, SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
 import { defaultDownloadsDir, defaultProfileRootDir, sanitizeProfileSegment, type SettingsStore } from './settings-store.ts'
 import {
@@ -76,6 +76,9 @@ export interface ManagedTab {
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
   snapshotRev: number
+  nextRefId: number
+  lastSnapshot?: LastSnapshotState
+  lastScroll?: { readonly x: number; readonly y: number }
   cdpDomainsEnabled?: boolean
   lastActivityAt: number
   pausedByUser: boolean
@@ -757,6 +760,7 @@ export class BrowserSessionManager {
       actionLog: [],
       listeners: new Set(),
       snapshotRev: 0,
+      nextRefId: 1,
       cdpDomainsEnabled: false,
       lastActivityAt: Date.now(),
       pausedByUser: false,
@@ -823,8 +827,13 @@ export class BrowserSessionManager {
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) {
         managed.snapshotRev += 1
+        managed.nextRefId = 1
+        managed.lastSnapshot = undefined
+        managed.lastScroll = undefined
         void syncNavState()
-        void screencast.captureSnapshotFrame()
+        if (screencast.isVisible()) {
+          void screencast.captureSnapshotFrame()
+        }
       }
     })
     page.on('download', (download) => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -153,7 +153,8 @@ try {
   assert.equal(statusRes.status, 200)
   const statusJson = await statusRes.json()
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
-  assert.equal(statusJson.version, '0.6.0', 'expected status version to match package.json via __DPB_VERSION__')
+  const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+  assert.equal(statusJson.version, pkgVersion, 'expected status version to match package.json via __DPB_VERSION__')
 
   const docRes = await fetch(`${origin}${DOCTOR_PATH}`)
   assert.equal(docRes.status, 200)

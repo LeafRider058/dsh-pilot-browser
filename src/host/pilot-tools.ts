@@ -15,8 +15,12 @@ import {
   capturePreActionState,
   computeObservedDelta,
   computeObservedDeltaWithCaptcha,
+  findTargetByTextAndRole,
   formatObservedDelta,
   resolveRefTarget,
+  waitForDomStable,
+  waitForSpaContentIfEmpty,
+  type SnapshotMode,
   type SnapshotRefTarget,
 } from './dom-snapshot.ts'
 import { captureTabScreenshot } from './element-inspector.ts'
@@ -49,7 +53,12 @@ async function maybePauseForCaptcha(
 
 async function captureCompactSnapshotText(
   tab: ManagedTab,
-  opts?: { readonly maxElements?: number; readonly settleMs?: number; readonly signal?: AbortSignal },
+  opts?: {
+    readonly maxElements?: number
+    readonly settleMs?: number
+    readonly mode?: SnapshotMode
+    readonly signal?: AbortSignal
+  },
 ): Promise<string | undefined> {
   if (tab.page.isClosed() || tab.pendingDialog) return undefined
   try {
@@ -60,6 +69,7 @@ async function captureCompactSnapshotText(
     const snap = await capturePageSnapshot(tab, {
       maxElements: opts?.maxElements ?? 60,
       maxSummaryChars: 1200,
+      mode: opts?.mode ?? 'full',
       signal: opts?.signal,
     })
     return snap.formattedText
@@ -238,7 +248,7 @@ function resolveEffectiveSessionId(
 
 async function resolveTargetPoint(
   tab: ManagedTab,
-  args: { readonly ref?: string; readonly x?: number; readonly y?: number },
+  args: { readonly ref?: string; readonly text?: string; readonly role?: string; readonly x?: number; readonly y?: number },
   signal?: AbortSignal,
 ): Promise<{
   readonly x: number
@@ -258,10 +268,22 @@ async function resolveTargetPoint(
       label: resolved.name || resolved.role,
     }
   }
+  if (typeof args.text === 'string' && args.text.trim().length > 0) {
+    const found = await findTargetByTextAndRole(tab, { text: args.text, role: args.role }, signal)
+    if (!found) {
+      throw new Error(`未找到匹配文本 "${args.text}" 的可交互元素，请调用 pilot_browser_snapshot 检查当前页面`)
+    }
+    return {
+      x: found.x,
+      y: found.y,
+      bbox: found.bbox,
+      label: found.label,
+    }
+  }
   if (typeof args.x === 'number' && typeof args.y === 'number') {
     return { x: Math.round(args.x), y: Math.round(args.y) }
   }
-  throw new Error('必须提供有效的 ref（如 "e1"）或 (x, y) 坐标')
+  throw new Error('必须提供有效的 ref（如 "e1"）、text 或 (x, y) 坐标')
 }
 
 export function createPilotBrowserTools(
@@ -355,11 +377,25 @@ export function createPilotBrowserTools(
       })
       manager.revealTabOnce(sessionId, tab.tabId, a.url)
       await manager.navigate(tab, a.url, exec.signal)
-      const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
-      const snapshot =
-        a.includeSnapshot !== false && !tab.navState.error && !captchaDetected && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { maxElements: a.maxElements ?? 60, signal: exec.signal })
-          : undefined
+      let captchaDetected: { readonly kind: string; readonly reason: string } | undefined
+      let snapshot: string | undefined
+      if (a.includeSnapshot !== false && !tab.navState.error && !tab.pendingDialog) {
+        await waitForSpaContentIfEmpty(tab, { maxWaitMs: 650, quietMs: 120, signal: exec.signal })
+        try {
+          const snap = await capturePageSnapshot(tab, {
+            maxElements: a.maxElements ?? 60,
+            maxSummaryChars: 1200,
+            includeCaptcha: true,
+            signal: exec.signal,
+          })
+          captchaDetected = snap.captcha ? pauseForDetectedCaptcha(manager, tab, snap.captcha) : undefined
+          if (!captchaDetected) snapshot = snap.formattedText
+        } catch (err) {
+          if (exec.signal?.aborted) throw err
+        }
+      } else {
+        captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+      }
       if (!captchaDetected) {
         manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
         manager.emitCursor(tab, {
@@ -392,6 +428,11 @@ export function createPilotBrowserTools(
       properties: {
         tabId: { type: 'string', description: 'Optional tab ID.' },
         maxElements: { type: 'number', description: 'Max interactive elements to return (10-250, default 120).' },
+        mode: {
+          type: 'string',
+          enum: ['full', 'diff', 'viewport'],
+          description: 'Snapshot mode: "full" (default), "diff" (compact delta vs last snapshot on same URL keeping unchanged refs valid), or "viewport" (only visible in-viewport elements).',
+        },
       },
     },
     output: {
@@ -413,7 +454,7 @@ export function createPilotBrowserTools(
     },
     presentCall: () => ({ card: 'generic', title: '观察页面结构与可交互元素', kind: 'other' }),
     async execute(args, exec) {
-      const a = (args ?? {}) as { tabId?: string; maxElements?: number }
+      const a = (args ?? {}) as { tabId?: string; maxElements?: number; mode?: SnapshotMode }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
@@ -429,10 +470,17 @@ export function createPilotBrowserTools(
         durationMs: 120,
       })
       try {
-        const snap = await capturePageSnapshot(tab, { maxElements: a.maxElements, signal: exec.signal })
-        void tab.screencast.captureSnapshotFrame()
-        manager.recordAction(tab, 'snapshot', `观察页面结构 (${snap.elements.length} 个元素)`)
-        const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+        const snap = await capturePageSnapshot(tab, {
+          maxElements: a.maxElements,
+          mode: a.mode,
+          includeCaptcha: true,
+          signal: exec.signal,
+        })
+        if (tab.screencast.isVisible()) {
+          void tab.screencast.captureSnapshotFrame()
+        }
+        manager.recordAction(tab, 'snapshot', `观察页面结构 (${snap.elements.length} 个元素${snap.isDiff ? ', diff' : ''})`)
+        const captchaDetected = snap.captcha ? pauseForDetectedCaptcha(manager, tab, snap.captcha) : undefined
         if (!captchaDetected) {
           manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
         }
@@ -460,11 +508,13 @@ export function createPilotBrowserTools(
       additionalProperties: false,
       properties: {
         ref: { type: 'string', description: 'Element ref from pilot_browser_snapshot, e.g. "e1".' },
+        text: { type: 'string', description: 'Optional visible text / aria-label to target directly without ref.' },
+        role: { type: 'string', description: 'Optional ARIA role filter when targeting by text (e.g. "button", "link").' },
         x: { type: 'number', description: 'Fallback viewport X coordinate.' },
         y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
         clickCount: { type: 'number', description: '1 for single click, 2 for double click.' },
-        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after clicking.' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact diff snapshot with refreshed [eN] refs after clicking.' },
         tabId: { type: 'string' },
       },
     },
@@ -519,6 +569,8 @@ export function createPilotBrowserTools(
     async execute(args, exec) {
       const a = (args ?? {}) as {
         ref?: string
+        text?: string
+        role?: string
         x?: number
         y?: number
         button?: 'left' | 'right' | 'middle'
@@ -552,7 +604,7 @@ export function createPilotBrowserTools(
       const captchaDetected = pauseForDetectedCaptcha(manager, tab, captcha)
       const snapshot =
         a.withSnapshot === true && !captchaDetected && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
           : undefined
       return {
         clicked: true,
@@ -576,9 +628,11 @@ export function createPilotBrowserTools(
       properties: {
         text: { type: 'string', description: 'Text to type.' },
         ref: { type: 'string', description: 'Optional element ref to focus first.' },
+        targetText: { type: 'string', description: 'Optional input placeholder/label to target directly without ref.' },
+        role: { type: 'string', description: 'Optional ARIA role filter when targeting by targetText.' },
         clear: { type: 'boolean', description: 'Clear existing input before typing.' },
         submit: { type: 'boolean', description: 'Press Enter after typing.' },
-        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after typing.' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact diff snapshot with refreshed [eN] refs after typing.' },
         tabId: { type: 'string' },
       },
       required: ['text'],
@@ -607,14 +661,25 @@ export function createPilotBrowserTools(
       return { card: 'generic', title: `输入文本${a?.ref ? ` -> ${a.ref}` : ''}`, kind: 'other', rawInput: args }
     },
     async execute(args, exec) {
-      const a = args as { text: string; ref?: string; clear?: boolean; submit?: boolean; withSnapshot?: boolean; tabId?: string }
+      const a = args as {
+        text: string
+        ref?: string
+        targetText?: string
+        role?: string
+        clear?: boolean
+        submit?: boolean
+        withSnapshot?: boolean
+        tabId?: string
+      }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
       manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
-      const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
+      const target = a.ref || a.targetText
+        ? await resolveTargetPoint(tab, { ref: a.ref, text: a.targetText, role: a.role }, exec.signal)
+        : undefined
       const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
       await aiType(manager, tab, {
         text: a.text,
@@ -627,7 +692,7 @@ export function createPilotBrowserTools(
       manager.recordAction(tab, 'type', `输入文本${target?.label ? `「${target.label}」` : ''}`, a.text.slice(0, 32))
       const snapshot =
         a.withSnapshot === true && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
           : undefined
       return {
         typed: true,
@@ -647,6 +712,8 @@ export function createPilotBrowserTools(
       additionalProperties: false,
       properties: {
         ref: { type: 'string' },
+        text: { type: 'string', description: 'Optional visible text / aria-label to target directly without ref.' },
+        role: { type: 'string', description: 'Optional ARIA role filter when targeting by text.' },
         x: { type: 'number' },
         y: { type: 'number' },
         tabId: { type: 'string' },
@@ -666,7 +733,7 @@ export function createPilotBrowserTools(
     },
     presentCall: () => ({ card: 'generic', title: '悬停目标元素', kind: 'other' }),
     async execute(args, exec) {
-      const a = (args ?? {}) as { ref?: string; x?: number; y?: number; tabId?: string }
+      const a = (args ?? {}) as { ref?: string; text?: string; role?: string; x?: number; y?: number; tabId?: string }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
@@ -752,7 +819,7 @@ export function createPilotBrowserTools(
       manager.recordAction(tab, 'scroll', `向${a.direction === 'up' ? '上' : a.direction === 'left' ? '左' : a.direction === 'right' ? '右' : '下'}滚动`)
       const snapshot =
         a.withSnapshot === true && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
           : undefined
       return {
         ...res,
@@ -876,7 +943,7 @@ export function createPilotBrowserTools(
 
   const waitTool: ToolDefinitionLike = {
     name: 'pilot_browser_wait',
-    description: 'Wait for a CSS selector, visible text, URL substring, or fixed milliseconds.',
+    description: 'Wait for a CSS selector, visible text, URL substring, DOM stability, network idle, or fixed milliseconds.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -884,8 +951,11 @@ export function createPilotBrowserTools(
         selector: { type: 'string' },
         text: { type: 'string' },
         urlContains: { type: 'string' },
+        domStableMs: { type: 'number', description: 'Wait until no DOM mutations occur for this many ms (50-3000).' },
+        networkIdle: { type: 'boolean', description: 'Wait for networkidle load state (bounded by timeoutMs).' },
         ms: { type: 'number' },
         timeoutMs: { type: 'number', description: 'Timeout in ms (default 10000).' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact diff snapshot after wait completes.' },
         tabId: { type: 'string' },
       },
     },
@@ -893,10 +963,14 @@ export function createPilotBrowserTools(
       schema: {
         type: 'object',
         additionalProperties: false,
-        properties: { satisfied: { type: 'boolean' }, url: { type: 'string' } },
+        properties: { satisfied: { type: 'boolean' }, url: { type: 'string' }, snapshot: { type: 'string' } },
         required: ['satisfied', 'url'],
       },
-      render: (_args, val) => [{ type: 'text', text: `Wait satisfied. URL: ${(val as { url: string }).url}` }],
+      render: (_args, val) => {
+        const v = val as { url: string; snapshot?: string }
+        const base = `Wait satisfied. URL: ${v.url}`
+        return [{ type: 'text', text: v.snapshot ? `${base}\n\n${v.snapshot}` : base }]
+      },
     },
     presentCall: () => ({ card: 'generic', title: '等待页面条件就绪', kind: 'other' }),
     async execute(args, exec) {
@@ -904,8 +978,11 @@ export function createPilotBrowserTools(
         selector?: string
         text?: string
         urlContains?: string
+        domStableMs?: number
+        networkIdle?: boolean
         ms?: number
         timeoutMs?: number
+        withSnapshot?: boolean
         tabId?: string
       }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
@@ -944,9 +1021,24 @@ export function createPilotBrowserTools(
             exec.signal,
           )
         }
-        await raceWithSignal(tab.screencast.captureSnapshotFrame(), exec.signal)
+        if (a.networkIdle) {
+          await raceWithSignal(
+            tab.page.waitForLoadState('networkidle', { timeout }).catch(() => undefined),
+            exec.signal,
+          )
+        }
+        if (typeof a.domStableMs === 'number' && a.domStableMs > 0) {
+          await waitForDomStable(tab, a.domStableMs, timeout, exec.signal)
+        }
+        if (tab.screencast.isVisible()) {
+          void tab.screencast.captureSnapshotFrame()
+        }
+        const snapshot =
+          a.withSnapshot === true && !tab.pendingDialog
+            ? await captureCompactSnapshotText(tab, { mode: 'diff', signal: exec.signal })
+            : undefined
         manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
-        return { satisfied: true, url: tab.page.url() }
+        return { satisfied: true, url: tab.page.url(), ...(snapshot ? { snapshot } : {}) }
       } catch (err) {
         manager.setHud(tab, 'idle', exec.signal?.aborted ? '操作已取消' : '等待超时', 'ai')
         throw err
@@ -1326,6 +1418,7 @@ export function createPilotBrowserTools(
               action: { type: 'string', enum: ['open', 'click', 'type', 'press', 'hover', 'scroll', 'select_option', 'wait'] },
               url: { type: 'string' },
               ref: { type: 'string' },
+              role: { type: 'string' },
               x: { type: 'number' },
               y: { type: 'number' },
               text: { type: 'string' },
@@ -1337,6 +1430,7 @@ export function createPilotBrowserTools(
               value: { type: 'string' },
               label: { type: 'string' },
               ms: { type: 'number' },
+              domStableMs: { type: 'number' },
               selector: { type: 'string' },
             },
             required: ['action'],
@@ -1379,6 +1473,7 @@ export function createPilotBrowserTools(
           action: 'open' | 'click' | 'type' | 'press' | 'hover' | 'scroll' | 'select_option' | 'wait'
           url?: string
           ref?: string
+          role?: string
           x?: number
           y?: number
           text?: string
@@ -1390,6 +1485,7 @@ export function createPilotBrowserTools(
           value?: string
           label?: string
           ms?: number
+          domStableMs?: number
           selector?: string
         }>
         withSnapshot?: boolean
@@ -1424,11 +1520,12 @@ export function createPilotBrowserTools(
           if (step.action === 'open') {
             if (!step.url) throw new Error('open 缺少 url')
             await manager.navigate(tab, step.url, exec.signal)
+            await waitForSpaContentIfEmpty(tab, { maxWaitMs: 650, quietMs: 120, signal: exec.signal })
             results.push(`opened ${tab.navState.url || step.url}`)
           } else if (step.action === 'click') {
-            const target = await resolveTargetPoint(tab, step, exec.signal)
+            const target = await resolveTargetPoint(tab, { ref: step.ref, text: step.text, role: step.role, x: step.x, y: step.y }, exec.signal)
             await aiClick(manager, tab, { x: target.x, y: target.y, bbox: target.bbox, label: target.label, signal: exec.signal })
-            results.push(`clicked ${step.ref ?? `(${target.x},${target.y})`}`)
+            results.push(`clicked ${step.ref ?? step.text ?? `(${target.x},${target.y})`}`)
           } else if (step.action === 'type') {
             if (typeof step.text !== 'string') throw new Error('type 缺少 text')
             const target = step.ref ? await resolveTargetPoint(tab, { ref: step.ref }, exec.signal) : undefined
@@ -1439,9 +1536,9 @@ export function createPilotBrowserTools(
             await aiPress(manager, tab, { key: step.key, signal: exec.signal })
             results.push(`pressed ${step.key}`)
           } else if (step.action === 'hover') {
-            const target = await resolveTargetPoint(tab, step, exec.signal)
+            const target = await resolveTargetPoint(tab, { ref: step.ref, text: step.text, role: step.role, x: step.x, y: step.y }, exec.signal)
             await aiHover(manager, tab, { x: target.x, y: target.y, bbox: target.bbox, label: target.label, signal: exec.signal })
-            results.push(`hovered ${step.ref ?? `(${target.x},${target.y})`}`)
+            results.push(`hovered ${step.ref ?? step.text ?? `(${target.x},${target.y})`}`)
           } else if (step.action === 'scroll') {
             const target = step.ref ? await resolveTargetPoint(tab, { ref: step.ref }, exec.signal) : undefined
             await aiScroll(manager, tab, { direction: step.direction ?? 'down', amount: step.amount, x: step.x, y: step.y, target, signal: exec.signal })
@@ -1455,6 +1552,19 @@ export function createPilotBrowserTools(
           } else if (step.action === 'wait') {
             if (step.ms && step.ms > 0) await sleepWithSignal(Math.min(10_000, step.ms), exec.signal)
             if (step.selector) await raceWithSignal(tab.page.waitForSelector(step.selector, { state: 'visible', timeout: 8000 }), exec.signal)
+            if (step.text) {
+              await raceWithSignal(
+                tab.page.waitForFunction(
+                  (needle) => (document.body?.innerText || '').includes(needle),
+                  step.text,
+                  { timeout: 8000 },
+                ),
+                exec.signal,
+              )
+            }
+            if (step.domStableMs && step.domStableMs > 0) {
+              await waitForDomStable(tab, step.domStableMs, 8000, exec.signal)
+            }
             results.push('waited')
           }
           const nextStepUrl = tab.page.isClosed() ? '' : tab.page.url()
@@ -1482,7 +1592,7 @@ export function createPilotBrowserTools(
       }
       const snapshot =
         a.withSnapshot === true && !stoppedReason && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
           : undefined
       manager.recordAction(tab, 'batch', `批量执行 ${results.length}/${a.steps.length} 步`, stoppedReason)
       return {

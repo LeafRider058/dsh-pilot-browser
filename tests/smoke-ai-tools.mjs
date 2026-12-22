@@ -140,6 +140,45 @@ const V3_HTML = `<!doctype html>
 </body>
 </html>`
 
+const SPA_DELAY_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SPA Delay Test</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#0f172a;color:#f8fafc;">
+  <div id="app"></div>
+  <script>
+    setTimeout(() => {
+      document.getElementById('app').innerHTML =
+        '<h1>Hydrated SPA Heading</h1><p>This content arrived after initial domcontentloaded.</p><button id="spa-btn">Launch Workspace</button>';
+    }, 180);
+  </script>
+</body>
+</html>`
+
+const PHASE2_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Phase 2 Lab</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#111827;color:#f9fafb;">
+  <h1>Phase 2 Lab</h1>
+  <button id="keep-btn" onclick="window.__keepClicks = (window.__keepClicks || 0) + 1">Keep Action</button>
+  <button id="heal-btn" onclick="window.__healClicks = (window.__healClicks || 0) + 1">Self Heal Target</button>
+  <button id="text-btn" onclick="window.__textClicks = (window.__textClicks || 0) + 1">Direct Text Click</button>
+  <div id="dyn"></div>
+  <script>
+    window.__keepClicks = 0;
+    window.__healClicks = 0;
+    window.__textClicks = 0;
+    window.__addButtons = () => {
+      const d = document.getElementById('dyn');
+      d.innerHTML = '<button id="new-btn">Dynamic Added</button>';
+    };
+    window.__replaceHealBtn = () => {
+      const oldBtn = document.getElementById('heal-btn');
+      oldBtn.outerHTML = '<button id="heal-btn-v2" onclick="window.__healClicks += 1">Self Heal Target</button>';
+    };
+  </script>
+</body>
+</html>`
+
 const exactRoutes = new Map()
 const upgradeRoutes = new Map()
 const tools = new Map()
@@ -175,6 +214,16 @@ const server = createServer((req, res) => {
   if (url.pathname === '/v3') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     res.end(V3_HTML)
+    return
+  }
+  if (url.pathname === '/spa-delay') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(SPA_DELAY_HTML)
+    return
+  }
+  if (url.pathname === '/phase2') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(PHASE2_HTML)
     return
   }
   const route = exactRoutes.get(url.pathname)
@@ -570,6 +619,45 @@ try {
   const pxJson = await tools.get('pilot_browser_eval').execute({ expression: 'window.__countPaintedPixels()' }, canvasExec)
   const painted = JSON.parse(pxJson.resultJson)
   assert.ok(painted > 500, `expected >500 painted canvas pixels, got ${painted}`)
+
+  // 18. Phase 2: SPA smart settle on open
+  const p2Exec = { signal: new AbortController().signal, agent: { id: 'phase2-session', session: {} } }
+  const spaOpen = await openDef.execute({ url: `${origin}/spa-delay` }, p2Exec)
+  assert.match(spaOpen.snapshot || '', /Launch Workspace/, 'expected open() to wait briefly for empty SPA hydration')
+
+  // 19. Phase 2: diff snapshot preserves unchanged refs, ref self-healing on DOM replace, direct text targeting, domStable wait
+  const p2Open = await openDef.execute({ url: `${origin}/phase2` }, p2Exec)
+  const keepMatch = /\[(e\d+)\].*Keep Action/.exec(p2Open.snapshot || '')
+  const healMatch = /\[(e\d+)\].*Self Heal Target/.exec(p2Open.snapshot || '')
+  assert.ok(keepMatch && healMatch, `expected Keep/Heal refs in phase2 open snapshot:\n${p2Open.snapshot}`)
+  const keepRef = keepMatch[1]
+  const healRef = healMatch[1]
+
+  await tools.get('pilot_browser_eval').execute({ expression: 'window.__addButtons()' }, p2Exec)
+  const diffSnap = await tools.get('pilot_browser_snapshot').execute({ mode: 'diff' }, p2Exec)
+  assert.match(diffSnap.formattedText, /diff vs #/, 'expected diff snapshot header')
+  assert.match(diffSnap.formattedText, /Dynamic Added/, 'expected newly added button in diff snapshot')
+
+  // Unchanged ref remains clickable after diff snapshot
+  await clickDef.execute({ ref: keepRef }, p2Exec)
+  const keepClicks = JSON.parse((await tools.get('pilot_browser_eval').execute({ expression: 'window.__keepClicks' }, p2Exec)).resultJson)
+  assert.equal(keepClicks, 1, 'expected unchanged ref to remain clickable after diff snapshot')
+
+  // Self-healing ref after same-page DOM node replacement
+  await tools.get('pilot_browser_eval').execute({ expression: 'window.__replaceHealBtn()' }, p2Exec)
+  await clickDef.execute({ ref: healRef }, p2Exec)
+  const healClicks = JSON.parse((await tools.get('pilot_browser_eval').execute({ expression: 'window.__healClicks' }, p2Exec)).resultJson)
+  assert.equal(healClicks, 1, 'expected self-healed ref click to succeed after DOM replacement')
+
+  // Direct text targeting without ref
+  await clickDef.execute({ text: 'Direct Text Click', role: 'button' }, p2Exec)
+  const textClicks = JSON.parse((await tools.get('pilot_browser_eval').execute({ expression: 'window.__textClicks' }, p2Exec)).resultJson)
+  assert.equal(textClicks, 1, 'expected direct text click to succeed')
+
+  // wait with domStableMs + withSnapshot
+  const stableWait = await tools.get('pilot_browser_wait').execute({ domStableMs: 120, withSnapshot: true }, p2Exec)
+  assert.equal(stableWait.satisfied, true)
+  assert.ok(typeof stableWait.snapshot === 'string' && stableWait.snapshot.includes('SnapshotRev: #'))
 
   lateWs.close()
   revealWs.close()

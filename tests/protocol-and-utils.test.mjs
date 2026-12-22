@@ -29,6 +29,7 @@ import { classifyInterstitialSignals } from '../src/host/interstitial-detect.ts'
 import { SettingsStore } from '../src/host/settings-store.ts'
 import { abortReasonOf, raceWithDialogOrTimeout, raceWithSignal, raceWithTimeoutAndSignal } from '../src/host/abort-utils.ts'
 import { sampleCurvePoints, transformStrokePoints } from '../src/host/curve-math.ts'
+import { buildSnapshotDiff } from '../src/host/dom-snapshot.ts'
 import { resolveHttpUrl, resolveWsUrl } from '../src/client/transport-url.ts'
 import { apply as applyHost } from '../lib/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -1289,4 +1290,106 @@ test('ScreencastController respects initialVisible=false and caps stream resolut
   assert.ok(startCall.params.maxWidth <= 1280, `expected maxWidth <= 1280, got ${startCall.params.maxWidth}`)
   assert.ok(startCall.params.maxHeight <= 1440, `expected maxHeight <= 1440, got ${startCall.params.maxHeight}`)
   await sc.dispose()
+})
+
+test('buildSnapshotDiff preserves unchanged refs, reports deltas, and omits identical summary', () => {
+  const baseEl = (ref, role, name, extra = {}) => ({
+    ref,
+    role,
+    name,
+    tag: role,
+    frameIndex: 0,
+    snapshotRev: 1,
+    bbox: { x: 10, y: 10, width: 80, height: 30 },
+    cx: 50,
+    cy: 25,
+    ...extra,
+  })
+  const prev = {
+    url: 'https://example.com/app',
+    title: 'App',
+    snapshotRev: 1,
+    summary: 'Stable page summary',
+    elements: [
+      baseEl('e1', 'textbox', 'Search', { value: '' }),
+      baseEl('e2', 'button', 'Submit'),
+      baseEl('e3', 'link', 'Old Link'),
+      baseEl('e4', 'button', 'Keep 1'),
+      baseEl('e5', 'button', 'Keep 2'),
+      baseEl('e6', 'button', 'Keep 3'),
+      baseEl('e7', 'button', 'Keep 4'),
+      baseEl('e8', 'button', 'Keep 5'),
+      baseEl('e9', 'button', 'Keep 6'),
+      baseEl('e10', 'button', 'Keep 7'),
+      baseEl('e11', 'button', 'Keep 8'),
+      baseEl('e12', 'button', 'Keep 9'),
+    ],
+  }
+  const nextRaw = [
+    baseEl(undefined, 'textbox', 'Search', { value: 'hello' }),
+    baseEl(undefined, 'button', 'Submit'),
+    baseEl(undefined, 'button', 'New Modal OK'),
+    baseEl(undefined, 'button', 'Keep 1'),
+    baseEl(undefined, 'button', 'Keep 2'),
+    baseEl(undefined, 'button', 'Keep 3'),
+    baseEl(undefined, 'button', 'Keep 4'),
+    baseEl(undefined, 'button', 'Keep 5'),
+    baseEl(undefined, 'button', 'Keep 6'),
+    baseEl(undefined, 'button', 'Keep 7'),
+    baseEl(undefined, 'button', 'Keep 8'),
+    baseEl(undefined, 'button', 'Keep 9'),
+  ].map(({ ref: _r, ...rest }) => rest)
+
+  const diff = buildSnapshotDiff(
+    prev,
+    nextRaw,
+    'https://example.com/app',
+    'App',
+    2,
+    'Stable page summary',
+    13,
+    { width: 1280, height: 720 },
+    { x: 0, y: 0, maxX: 0, maxY: 0 },
+  )
+  assert.equal(diff.useDiff, true)
+  assert.equal(diff.nextRefId, 14)
+  assert.equal(diff.elements.find((e) => e.name === 'Submit')?.ref, 'e2')
+  assert.equal(diff.elements.find((e) => e.name === 'New Modal OK')?.ref, 'e13')
+  assert.match(diff.formattedText, /diff vs #1/)
+  assert.match(diff.formattedText, /\+ Added Elements \(1\):/)
+  assert.match(diff.formattedText, /~ Changed Elements \(1\):/)
+  assert.match(diff.formattedText, /- Removed Elements \(1\):/)
+  assert.doesNotMatch(diff.formattedText, /Page Text Summary/)
+
+  // Falls back to full when URL changes
+  const diffUrl = buildSnapshotDiff(
+    prev,
+    nextRaw,
+    'https://example.com/other',
+    'Other',
+    3,
+    'New summary',
+    14,
+    { width: 1280, height: 720 },
+    { x: 0, y: 0, maxX: 0, maxY: 0 },
+  )
+  assert.equal(diffUrl.useDiff, false)
+
+  // Falls back to full when >=70% of elements change
+  const rewrittenRaw = Array.from({ length: 12 }, (_, i) => {
+    const { ref: _r, ...rest } = baseEl(undefined, 'button', `Brand New ${i}`)
+    return rest
+  })
+  const diffRewrite = buildSnapshotDiff(
+    prev,
+    rewrittenRaw,
+    'https://example.com/app',
+    'App',
+    4,
+    'Rewritten',
+    14,
+    { width: 1280, height: 720 },
+    { x: 0, y: 0, maxX: 0, maxY: 0 },
+  )
+  assert.equal(diffRewrite.useDiff, false)
 })
