@@ -19,7 +19,7 @@ import {
   type TabNavState,
   type TabSummary,
 } from '../shared/protocol.ts'
-import { abortReasonOf, raceWithSignal, raceWithTimeoutAndSignal, throwIfAborted } from './abort-utils.ts'
+import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
 import type { BookmarksHistoryStore } from './bookmarks-history-store.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
@@ -76,6 +76,7 @@ export interface ManagedTab {
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
   snapshotRev: number
+  cdpDomainsEnabled?: boolean
   lastActivityAt: number
   pausedByUser: boolean
   pendingDialog: PendingDialogEntry | null
@@ -727,6 +728,7 @@ export class BrowserSessionManager {
       getFormat: () => this.getSettings().screencastFormat,
       hasSubscribers: () => this.hasTabListeners(managed),
       isActive: () => managed.hud.controlMode === 'ai' || managed.navState.loading,
+      initialVisible: false,
       onFrame: (frame) => {
         this.emitFrame(managed, frame)
       },
@@ -755,6 +757,7 @@ export class BrowserSessionManager {
       actionLog: [],
       listeners: new Set(),
       snapshotRev: 0,
+      cdpDomainsEnabled: false,
       lastActivityAt: Date.now(),
       pausedByUser: false,
       pendingDialog: null,
@@ -981,7 +984,6 @@ export class BrowserSessionManager {
     const prevActive = this.activeTabBySession.get(sessionId)
     this.tabs.set(key, managed)
     this.activeTabBySession.set(sessionId, tabId)
-    await screencast.start()
 
     // Crash / idle-sleep auto-recovery: restore last known URL when tab was previously open
     const sleeping = this.sleepingTabs.get(key)
@@ -1403,9 +1405,9 @@ export class BrowserSessionManager {
         tab.page.off('framenavigated', onMainFrameNav)
       }
 
-      await raceWithTimeoutAndSignal(tab.screencast.captureSnapshotFrame(), 2000, 'navigate:snapshot', signal).catch((e) => {
-        if (signal?.aborted) throw e
-      })
+      if (!tab.page.isClosed() && !tab.pendingDialog && tab.screencast.isVisible()) {
+        void tab.screencast.captureSnapshotFrame()
+      }
       const finalUrl = tab.page.url() === 'about:blank' ? targetUrl : tab.page.url()
       const nextOrigin = (() => {
         try {
@@ -1417,11 +1419,13 @@ export class BrowserSessionManager {
       if (nextOrigin && nextOrigin !== prevOrigin) {
         tab.screencast.scheduleRestart()
       }
-      const title = await tab.page.title().catch(() => '')
-      const hist = await tab.cdp.send('Page.getNavigationHistory').catch(() => null) as {
-        currentIndex: number
-        entries: unknown[]
-      } | null
+      const [title, hist] = await Promise.all([
+        tab.page.title().catch(() => ''),
+        tab.cdp.send('Page.getNavigationHistory').catch(() => null) as Promise<{
+          currentIndex: number
+          entries: unknown[]
+        } | null>,
+      ])
       tab.navState = {
         url: finalUrl,
         title: title || hostLabel,

@@ -3,6 +3,11 @@
 import type { ElementBBox } from '../shared/protocol.ts'
 import { raceWithTimeoutAndSignal } from './abort-utils.ts'
 import type { ManagedTab } from './browser-session-manager.ts'
+import {
+  classifyInterstitialSignals,
+  type InterstitialDetection,
+  type RawInterstitialSignals,
+} from './interstitial-detect.ts'
 
 export interface SnapshotRefTarget {
   readonly ref: string
@@ -205,22 +210,25 @@ export async function capturePreActionState(
   }
 }
 
-export async function computeObservedDelta(
+export async function computeObservedDeltaWithCaptcha(
   tab: ManagedTab,
   before: ActionPreState,
   tabCount: number,
-  signal?: AbortSignal,
-): Promise<ObservedChange> {
+  options?: { readonly checkCaptcha?: boolean; readonly signal?: AbortSignal },
+): Promise<{ readonly delta: ObservedChange; readonly captcha: InterstitialDetection }> {
+  const signal = options?.signal
+  const checkCaptcha = options?.checkCaptcha === true
   const afterUrl = tab.page.isClosed() ? tab.navState.url : tab.page.url()
   let afterTitle = before.title
   let afterScrollX = before.scrollX
   let afterScrollY = before.scrollY
   let focused = ''
+  let captcha: InterstitialDetection = { detected: false }
 
   if (!tab.page.isClosed() && !tab.pendingDialog) {
     try {
       const st = await raceWithTimeoutAndSignal(
-        tab.page.evaluate(() => {
+        tab.page.evaluate((includeCaptcha: boolean) => {
           const ae = document.activeElement
           let focusDesc = ''
           if (ae && ae !== document.body && ae !== document.documentElement) {
@@ -229,13 +237,60 @@ export async function computeObservedDelta(
             const lbl = ae.getAttribute('aria-label') || ae.getAttribute('placeholder') || ''
             if (lbl) focusDesc += `[${lbl.slice(0, 30)}]`
           }
+          let signals: RawInterstitialSignals | undefined
+          if (includeCaptcha) {
+            const isShown = (el: Element): boolean => {
+              const style = window.getComputedStyle(el)
+              if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                return false
+              }
+              const rect = el.getBoundingClientRect()
+              return rect.width >= 20 && rect.height >= 20
+            }
+            const visibleIframes: string[] = []
+            for (const frame of document.querySelectorAll('iframe')) {
+              if (!isShown(frame)) continue
+              const src = frame.getAttribute('src') || ''
+              if (src) visibleIframes.push(src)
+            }
+            const widgetSelectors: Array<[string, string]> = [
+              ['cf-turnstile', '.cf-turnstile, [data-sitekey][class*="turnstile"], input[name="cf-turnstile-response"]'],
+              ['cf-challenge', '#challenge-form, #cf-challenge-running, .cf-browser-verification'],
+              ['g-recaptcha', '.g-recaptcha, [data-sitekey].g-recaptcha'],
+              ['h-captcha', '.h-captcha'],
+              ['geetest', '.geetest_holder, .geetest_panel, .geetest_widget, .geetest_popup_box'],
+              ['tcaptcha', '#tcaptcha_transform, #tcaptcha_iframe, .tcaptcha-transform'],
+              ['aliyun-nc', '#nc_1_wrapper, .nc-container, .aliyun-captcha'],
+              ['yidun', '.yidun_popup, .yidun_panel, .yidun_bgimg'],
+            ]
+            const matchedWidgets: string[] = []
+            for (const [id, sel] of widgetSelectors) {
+              const nodes = document.querySelectorAll(sel)
+              for (const node of nodes) {
+                if (isShown(node)) {
+                  matchedWidgets.push(id)
+                  break
+                }
+              }
+            }
+            const rawText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
+            signals = {
+              url: window.location.href,
+              title: document.title || '',
+              bodyTextLen: rawText.length,
+              bodySample: rawText.slice(0, 600),
+              visibleIframes,
+              matchedWidgets,
+            }
+          }
           return {
             title: document.title || '',
             x: Math.round(window.scrollX),
             y: Math.round(window.scrollY),
             focusDesc,
+            ...(signals ? { signals } : {}),
           }
-        }),
+        }, checkCaptcha),
         2_500,
         'computeObservedDelta',
         signal,
@@ -244,6 +299,9 @@ export async function computeObservedDelta(
       afterScrollX = st.x
       afterScrollY = st.y
       focused = st.focusDesc
+      if (st.signals) {
+        captcha = classifyInterstitialSignals(st.signals)
+      }
     } catch (err) {
       if (signal?.aborted) throw err
     }
@@ -252,13 +310,26 @@ export async function computeObservedDelta(
   const dx = afterScrollX - before.scrollX
   const dy = afterScrollY - before.scrollY
   return {
-    ...(afterUrl !== before.url ? { urlChanged: afterUrl } : {}),
-    ...(afterTitle !== before.title ? { titleChanged: afterTitle } : {}),
-    ...(Math.abs(dx) > 10 || Math.abs(dy) > 10 ? { scrollDelta: { dx, dy } } : {}),
-    ...(tabCount > before.tabCount ? { newTabsOpened: tabCount - before.tabCount } : {}),
-    ...(tab.pendingDialog ? { dialogOpened: `${tab.pendingDialog.info.type}: ${tab.pendingDialog.info.message.slice(0, 60)}` } : {}),
-    ...(focused ? { focused } : {}),
+    delta: {
+      ...(afterUrl !== before.url ? { urlChanged: afterUrl } : {}),
+      ...(afterTitle !== before.title ? { titleChanged: afterTitle } : {}),
+      ...(Math.abs(dx) > 10 || Math.abs(dy) > 10 ? { scrollDelta: { dx, dy } } : {}),
+      ...(tabCount > before.tabCount ? { newTabsOpened: tabCount - before.tabCount } : {}),
+      ...(tab.pendingDialog ? { dialogOpened: `${tab.pendingDialog.info.type}: ${tab.pendingDialog.info.message.slice(0, 60)}` } : {}),
+      ...(focused ? { focused } : {}),
+    },
+    captcha,
   }
+}
+
+export async function computeObservedDelta(
+  tab: ManagedTab,
+  before: ActionPreState,
+  tabCount: number,
+  signal?: AbortSignal,
+): Promise<ObservedChange> {
+  const { delta } = await computeObservedDeltaWithCaptcha(tab, before, tabCount, { checkCaptcha: false, signal })
+  return delta
 }
 
 export function formatObservedDelta(delta: ObservedChange): string {
@@ -276,8 +347,8 @@ export async function capturePageSnapshot(
   tab: ManagedTab,
   options?: { readonly maxElements?: number; readonly maxSummaryChars?: number; readonly signal?: AbortSignal },
 ): Promise<PageSnapshotResult> {
-  const maxElements = Math.max(10, Math.min(250, options?.maxElements ?? 120))
-  const maxSummaryChars = Math.max(500, Math.min(8000, options?.maxSummaryChars ?? 3000))
+  const maxElements = Math.max(10, Math.min(250, options?.maxElements ?? 80))
+  const maxSummaryChars = Math.max(500, Math.min(8000, options?.maxSummaryChars ?? 2000))
 
   tab.snapshotRev += 1
   const rev = tab.snapshotRev
@@ -308,66 +379,91 @@ export async function capturePageSnapshot(
   // 1. Primary pass: CDP Accessibility Tree (zero DOM mutation, supports OOPIF child frames)
   const axDeadline = Date.now() + 8_000
   try {
-    await raceWithTimeoutAndSignal(
-      tab.cdp.send('Accessibility.enable').catch(() => undefined),
-      2_000,
-      'Accessibility.enable',
-      options?.signal,
-    ).catch((err) => { if (options?.signal?.aborted) throw err })
-    await raceWithTimeoutAndSignal(
-      tab.cdp.send('DOM.enable').catch(() => undefined),
-      2_000,
-      'DOM.enable',
-      options?.signal,
-    ).catch((err) => { if (options?.signal?.aborted) throw err })
+    if (!tab.cdpDomainsEnabled) {
+      await Promise.all([
+        raceWithTimeoutAndSignal(
+          tab.cdp.send('Accessibility.enable').catch(() => undefined),
+          2_000,
+          'Accessibility.enable',
+          options?.signal,
+        ).catch((err) => { if (options?.signal?.aborted) throw err }),
+        raceWithTimeoutAndSignal(
+          tab.cdp.send('DOM.enable').catch(() => undefined),
+          2_000,
+          'DOM.enable',
+          options?.signal,
+        ).catch((err) => { if (options?.signal?.aborted) throw err }),
+      ])
+      tab.cdpDomainsEnabled = true
+    }
 
     const axFrames: Array<{ frameIndex: number; nodes: RawAxNode[] }> = []
-    const mainAx = await raceWithTimeoutAndSignal(
-      tab.cdp.send('Accessibility.getFullAXTree') as Promise<{ nodes?: RawAxNode[] }>,
-      6_000,
-      'Accessibility.getFullAXTree',
-      options?.signal,
-    )
+    const [mainAx, frameTree] = await Promise.all([
+      raceWithTimeoutAndSignal(
+        tab.cdp.send('Accessibility.getFullAXTree') as Promise<{ nodes?: RawAxNode[] }>,
+        6_000,
+        'Accessibility.getFullAXTree',
+        options?.signal,
+      ),
+      raceWithTimeoutAndSignal(
+        tab.cdp.send('Page.getFrameTree') as Promise<{ frameTree?: FrameTreeNode }>,
+        3_000,
+        'Page.getFrameTree',
+        options?.signal,
+      ).catch(() => null),
+    ])
     if (Array.isArray(mainAx?.nodes)) {
       axFrames.push({ frameIndex: 0, nodes: mainAx.nodes })
     }
 
-    const frameTree = await raceWithTimeoutAndSignal(
-      tab.cdp.send('Page.getFrameTree') as Promise<{ frameTree?: FrameTreeNode }>,
-      3_000,
-      'Page.getFrameTree',
-      options?.signal,
-    ).catch(() => null)
     const childFrameIds: string[] = []
     collectFrameIds(frameTree?.frameTree, childFrameIds, 6)
-    for (let i = 0; i < childFrameIds.length; i += 1) {
-      if (Date.now() > axDeadline) break
-      try {
-        const subAx = await raceWithTimeoutAndSignal(
-          tab.cdp.send('Accessibility.getFullAXTree', { frameId: childFrameIds[i] }) as Promise<{ nodes?: RawAxNode[] }>,
-          3_000,
-          'Accessibility.getFullAXTree:child',
-          options?.signal,
-        )
-        if (Array.isArray(subAx?.nodes)) {
-          axFrames.push({ frameIndex: i + 1, nodes: subAx.nodes })
+    if (childFrameIds.length > 0 && Date.now() <= axDeadline) {
+      const subResults = await Promise.allSettled(
+        childFrameIds.map((frameId) =>
+          raceWithTimeoutAndSignal(
+            tab.cdp.send('Accessibility.getFullAXTree', { frameId }) as Promise<{ nodes?: RawAxNode[] }>,
+            3_000,
+            'Accessibility.getFullAXTree:child',
+            options?.signal,
+          ),
+        ),
+      )
+      for (let i = 0; i < subResults.length; i += 1) {
+        const res = subResults[i]
+        if (res.status === 'rejected') {
+          if (options?.signal?.aborted) throw res.reason
+          continue
         }
-      } catch (err) {
-        if (options?.signal?.aborted) throw err
-        // ignore detached or restricted frames
+        if (Array.isArray(res.value?.nodes)) {
+          axFrames.push({ frameIndex: i + 1, nodes: res.value.nodes })
+        }
       }
     }
 
+    const candidates: Array<{ frameIndex: number; node: RawAxNode; role: string; backendNodeId: number }> = []
     for (const frame of axFrames) {
       for (const node of frame.nodes) {
-        if (collected.length >= maxElements || Date.now() > axDeadline) break
         if (node.ignored || !node.backendDOMNodeId) continue
         const role = String(node.role?.value || '').toLowerCase()
         if (!INTERACTIVE_AX_ROLES.has(role)) continue
+        candidates.push({ frameIndex: frame.frameIndex, node, role, backendNodeId: node.backendDOMNodeId })
+      }
+    }
 
-        const bbox = await getBBoxByBackendNodeId(tab, node.backendDOMNodeId, options?.signal)
+    const BBOX_CONCURRENCY = 16
+    for (let start = 0; start < candidates.length; start += BBOX_CONCURRENCY) {
+      if (collected.length >= maxElements || Date.now() > axDeadline) break
+      const chunk = candidates.slice(start, start + BBOX_CONCURRENCY)
+      const bboxes = await Promise.all(
+        chunk.map((c) => getBBoxByBackendNodeId(tab, c.backendNodeId, options?.signal)),
+      )
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (collected.length >= maxElements) break
+        const bbox = bboxes[i]
         if (!bbox) continue
         if (bbox.y + bbox.height < -40 || bbox.y > tab.viewport.height + 1200) continue
+        const { frameIndex, node, role, backendNodeId } = chunk[i]
 
         const cx = Math.round(bbox.x + bbox.width / 2)
         const cy = Math.round(bbox.y + bbox.height / 2)
@@ -399,15 +495,14 @@ export async function capturePageSnapshot(
           ...(disabled ? { disabled } : {}),
           ...(checked !== undefined ? { checked } : {}),
           ...(offscreen ? { offscreen } : {}),
-          backendNodeId: node.backendDOMNodeId,
-          frameIndex: frame.frameIndex,
+          backendNodeId,
+          frameIndex,
           snapshotRev: rev,
           bbox,
           cx,
           cy,
         })
       }
-      if (collected.length >= maxElements) break
     }
   } catch {
     // Proceed cleanly with read-only Shadow DOM JS scan below
@@ -707,13 +802,37 @@ export async function resolveRefTarget(
 
   if (cached.backendNodeId) {
     try {
+      let liveBBox: ElementBBox | null = null
+      if (!cached.offscreen) {
+        liveBBox = await raceWithTimeoutAndSignal(
+          getBBoxByBackendNodeId(tab, cached.backendNodeId, signal),
+          2_000,
+          'resolveRefTarget:bbox',
+          signal,
+        )
+        const inViewport = liveBBox !== null &&
+          liveBBox.x + liveBBox.width >= 0 &&
+          liveBBox.x <= tab.viewport.width &&
+          liveBBox.y + liveBBox.height >= 0 &&
+          liveBBox.y <= tab.viewport.height
+        if (inViewport) {
+          const updated: SnapshotRefTarget = {
+            ...cached,
+            bbox: liveBBox!,
+            cx: Math.round(liveBBox!.x + liveBBox!.width / 2),
+            cy: Math.round(liveBBox!.y + liveBBox!.height / 2),
+          }
+          tab.refMap.set(cleanRef, updated)
+          return updated
+        }
+      }
       await raceWithTimeoutAndSignal(
         tab.cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: cached.backendNodeId }).catch(() => undefined),
         2_500,
         'DOM.scrollIntoViewIfNeeded',
         signal,
       )
-      const liveBBox = await raceWithTimeoutAndSignal(
+      liveBBox = await raceWithTimeoutAndSignal(
         getBBoxByBackendNodeId(tab, cached.backendNodeId, signal),
         2_000,
         'resolveRefTarget:bbox',

@@ -153,7 +153,7 @@ try {
   assert.equal(statusRes.status, 200)
   const statusJson = await statusRes.json()
   assert.equal(statusJson.browser.found, true, 'expected local browser to be found')
-  assert.equal(statusJson.version, '0.4.0', 'expected status version to match package.json via __DPB_VERSION__')
+  assert.equal(statusJson.version, '0.6.0', 'expected status version to match package.json via __DPB_VERSION__')
 
   const docRes = await fetch(`${origin}${DOCTOR_PATH}`)
   assert.equal(docRes.status, 200)

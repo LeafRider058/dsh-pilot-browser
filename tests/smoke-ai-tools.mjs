@@ -286,9 +286,12 @@ try {
     await new Promise((r) => setTimeout(r, 30))
   }
 
-  // 1. open
+  // 1. open (includes compact snapshot by default)
   const openRes = await runTool('pilot_browser_open', { url: `${origin}/search` })
   assert.equal(openRes.title, 'AI Search Portal')
+  assert.ok(typeof openRes.snapshot === 'string', 'expected default compact snapshot on pilot_browser_open')
+  assert.match(openRes.snapshot, /\[e1\].*搜索关键词/)
+  assert.match(openRes.snapshot, /\[e2\].*搜索/)
 
   // 2. snapshot
   const snap1 = await runTool('pilot_browser_snapshot', {})
@@ -499,18 +502,20 @@ try {
   }
   const dlList = await tools.get('pilot_browser_interact').execute({ action: 'download_list' }, v3Exec)
   assert.equal(dlList.ok, true)
-  // batch clicks shadow button and checks title change via observed
+  // batch clicks shadow button, checks title change via observed, and returns snapshot when requested
   const batchRes = await tools.get('pilot_browser_batch').execute({
     steps: [
       { action: 'click', ref: shadowMatch[1] },
       { action: 'wait', ms: 50 },
     ],
+    withSnapshot: true,
   }, v3Exec)
   assert.equal(batchRes.completed, 2)
+  assert.ok(typeof batchRes.snapshot === 'string' && batchRes.snapshot.includes('SnapshotRev: #'), 'expected snapshot on batch withSnapshot:true')
   const sTitle = await tools.get('pilot_browser_eval').execute({ expression: 'document.title' }, v3Exec)
   assert.equal(JSON.parse(sTitle.resultJson), 'Shadow Clicked')
-  // Stale ref rejected after navigation
-  await openDef.execute({ url: `${origin}/search` }, v3Exec)
+  // Stale ref rejected after navigation (includeSnapshot: false so refMap is empty)
+  await openDef.execute({ url: `${origin}/search`, includeSnapshot: false }, v3Exec)
   await assert.rejects(
     clickDef.execute({ ref: shadowMatch[1] }, v3Exec),
     /未找到引用元素/,

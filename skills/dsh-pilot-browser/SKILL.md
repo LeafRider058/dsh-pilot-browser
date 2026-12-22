@@ -7,13 +7,14 @@ whenToUse: Use whenever browsing websites, verifying web apps, filling forms, or
 # Pilot Browser Operating Guide
 
 1. **Choose the right observation tool**:
+   - `pilot_browser_open` already returns a compact initial snapshot with `[e1]`, `[e2]` refs by default—do not call `pilot_browser_snapshot` immediately after opening unless you need more elements.
    - For reading articles, docs, or answering questions from a long page, prefer `pilot_browser_read` with a focused `query` (BM25 ranking saves 80%+ tokens).
-   - For interacting with controls, call `pilot_browser_snapshot` and use the returned `[eN]` refs. Refs invalidate automatically after navigation.
+   - For interacting with controls, call `pilot_browser_snapshot` (or pass `withSnapshot: true` on `click`/`type`/`scroll`/`batch` to get refreshed refs in the same turn). Refs invalidate automatically after navigation.
    - For visual layout, charts, Canvas UIs, or debugging alignment, use `pilot_browser_screenshot` (pass `annotate: true` to overlay `[eN]` boxes).
    - For drawing smooth curves, arcs, signatures, or multi-stroke sketches on a `<canvas>` or whiteboard, use `pilot_browser_draw_curve` (supports `catmull_rom`, `quadratic`, `cubic`, `polyline`, multi-stroke `strokes`, and `ref` + `coordSpace: "element_normalized"`).
 
 2. **Batch multi-step workflows**:
-   - When filling multi-field forms or executing predictable click/type/press sequences, prefer `pilot_browser_batch` (up to 12 steps) instead of separate single-step turns.
+   - When opening a page or filling multi-field forms / executing predictable click/type/press sequences, prefer `pilot_browser_batch` (supports `open` steps, up to 12 steps, and optional `withSnapshot: true`) instead of separate single-step turns.
    - Every mutating action (`click`, `type`, `press`, `select_option`, `drag`) returns an `observed` summary of URL/title/scroll/dialog/focus changes—do not call `snapshot` again unless you need new refs.
 
 3. **Verify web apps with diagnostics**:

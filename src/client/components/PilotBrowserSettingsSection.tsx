@@ -7,6 +7,7 @@ import {
   DOCTOR_PATH,
   INSTALL_BROWSER_PATH,
   SETTINGS_PATH,
+  type ActionSpeedMode,
   type BrowserDetectResult,
   type BrowserInstallState,
   type CookieDomainSummary,
@@ -301,6 +302,21 @@ export function PilotBrowserSettingsSection(): ReactNode {
           >
             <option value="webp">WebP（推荐，小字更清晰且体积更小）</option>
             <option value="jpeg">JPEG（兼容优先）</option>
+          </select>
+        </label>
+
+        <label className="dpb-settings-field">
+          <span className="dpb-settings-label">AI 操作速度模式</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.actionSpeed}
+            onChange={(e) => {
+              const actionSpeed = e.currentTarget.value as ActionSpeedMode
+              setSettings((s) => ({ ...s, actionSpeed }))
+            }}
+          >
+            <option value="fast">极速丝滑（推荐，更低延迟、Agent 响应更快）</option>
+            <option value="smooth">演示动画（较慢光标轨迹，适合录屏观察）</option>
           </select>
         </label>
 

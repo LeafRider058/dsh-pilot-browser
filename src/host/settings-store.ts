@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_PILOT_SETTINGS,
+  type ActionSpeedMode,
   type PilotBrowserSettings,
   type ProfileMode,
   type ScreencastFormat,
@@ -16,6 +17,7 @@ const VALID_SEARCH_ENGINES = new Set<SearchEngineId>(['bing', 'google', 'baidu',
 const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive', 'mobile', 'tablet'])
 const VALID_PROFILE_MODES = new Set<ProfileMode>(['shared', 'session', 'ephemeral'])
 const VALID_SCREENCAST_FORMATS = new Set<ScreencastFormat>(['webp', 'jpeg'])
+const VALID_ACTION_SPEEDS = new Set<ActionSpeedMode>(['fast', 'smooth'])
 
 export function defaultSettingsFilePath(): string {
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -92,6 +94,11 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       ? (obj.screencastFormat as ScreencastFormat)
       : base.screencastFormat
 
+  const actionSpeed =
+    typeof obj.actionSpeed === 'string' && VALID_ACTION_SPEEDS.has(obj.actionSpeed as ActionSpeedMode)
+      ? (obj.actionSpeed as ActionSpeedMode)
+      : base.actionSpeed
+
   const qualityRaw = typeof obj.screencastQuality === 'number' ? obj.screencastQuality : base.screencastQuality
   const screencastQuality = Number.isFinite(qualityRaw)
     ? Math.max(50, Math.min(95, Math.round(qualityRaw)))
@@ -108,6 +115,7 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
     viewportMode,
     profileMode,
     screencastFormat,
+    actionSpeed,
     executablePath: typeof obj.executablePath === 'string' ? obj.executablePath.trim() : base.executablePath,
     proxyServer: typeof obj.proxyServer === 'string' ? obj.proxyServer.trim() : base.proxyServer,
     screencastQuality,

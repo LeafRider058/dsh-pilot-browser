@@ -14,6 +14,7 @@ import {
   capturePageSnapshot,
   capturePreActionState,
   computeObservedDelta,
+  computeObservedDeltaWithCaptcha,
   formatObservedDelta,
   resolveRefTarget,
   type SnapshotRefTarget,
@@ -23,6 +24,19 @@ import { detectInterstitialOnPage, type InterstitialDetection } from './intersti
 import { readPageAsMarkdown } from './page-reader.ts'
 import { aiClick, aiDrag, aiDrawCurve, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
 
+function pauseForDetectedCaptcha(
+  manager: BrowserSessionManager,
+  tab: ManagedTab,
+  captcha: InterstitialDetection,
+): { readonly kind: string; readonly reason: string } | undefined {
+  if (!captcha.detected || !captcha.kind || !captcha.reason) return undefined
+  manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
+  tab.pausedByUser = true
+  manager.setHud(tab, 'waiting_human', `检测到人机验证（${captcha.reason}），请完成后点击交回 AI`, 'human')
+  manager.recordAction(tab, 'human', '检测到人机验证，等待用户接管', captcha.reason)
+  return { kind: captcha.kind, reason: captcha.reason }
+}
+
 async function maybePauseForCaptcha(
   manager: BrowserSessionManager,
   tab: ManagedTab,
@@ -30,12 +44,29 @@ async function maybePauseForCaptcha(
 ): Promise<{ readonly kind: string; readonly reason: string } | undefined> {
   if (tab.page.isClosed() || tab.pendingDialog) return undefined
   const captcha: InterstitialDetection = await detectInterstitialOnPage(tab.page, signal)
-  if (!captcha.detected || !captcha.kind || !captcha.reason) return undefined
-  manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
-  tab.pausedByUser = true
-  manager.setHud(tab, 'waiting_human', `检测到人机验证（${captcha.reason}），请完成后点击交回 AI`, 'human')
-  manager.recordAction(tab, 'human', '检测到人机验证，等待用户接管', captcha.reason)
-  return { kind: captcha.kind, reason: captcha.reason }
+  return pauseForDetectedCaptcha(manager, tab, captcha)
+}
+
+async function captureCompactSnapshotText(
+  tab: ManagedTab,
+  opts?: { readonly maxElements?: number; readonly settleMs?: number; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  if (tab.page.isClosed() || tab.pendingDialog) return undefined
+  try {
+    if (opts?.settleMs && opts.settleMs > 0) {
+      await sleepWithSignal(opts.settleMs, opts.signal)
+    }
+    if (tab.page.isClosed() || tab.pendingDialog) return undefined
+    const snap = await capturePageSnapshot(tab, {
+      maxElements: opts?.maxElements ?? 60,
+      maxSummaryChars: 1200,
+      signal: opts?.signal,
+    })
+    return snap.formattedText
+  } catch (err) {
+    if (opts?.signal?.aborted) throw err
+    return undefined
+  }
 }
 
 export interface ToolRunContextLike {
@@ -247,6 +278,8 @@ export function createPilotBrowserTools(
         url: { type: 'string', description: 'Target URL or domain (e.g. https://github.com)' },
         tabId: { type: 'string', description: 'Optional tab ID; defaults to the active sidebar tab.' },
         newTab: { type: 'boolean', description: 'If true, open in a new tab.' },
+        includeSnapshot: { type: 'boolean', description: 'Return a compact initial snapshot with [eN] refs (default true).' },
+        maxElements: { type: 'number', description: 'Max interactive elements when includeSnapshot is true (default 60).' },
       },
       required: ['url'],
     },
@@ -259,6 +292,7 @@ export function createPilotBrowserTools(
           url: { type: 'string' },
           title: { type: 'string' },
           error: { type: 'string' },
+          snapshot: { type: 'string' },
           captchaDetected: {
             type: 'object',
             additionalProperties: false,
@@ -277,6 +311,7 @@ export function createPilotBrowserTools(
           url: string
           title: string
           error?: string
+          snapshot?: string
           captchaDetected?: { kind: string; reason: string }
         }
         if (v.error) return [{ type: 'text', text: `Failed to open ${v.url} (tab ${v.tabId}): ${v.error}` }]
@@ -287,7 +322,7 @@ export function createPilotBrowserTools(
             text: `${base}\n[WAITING_HUMAN] 检测到人机验证（${v.captchaDetected.reason}）。已自动暂停 AI 并等待用户在侧边栏手动完成验证，请勿尝试绕过，直接提示用户在侧边浏览器完成验证后点击「交回 AI 继续」。`,
           }]
         }
-        return [{ type: 'text', text: base }]
+        return [{ type: 'text', text: v.snapshot ? `${base}\n\n${v.snapshot}` : base }]
       },
     },
     presentCall: (args) => {
@@ -295,7 +330,13 @@ export function createPilotBrowserTools(
       return { card: 'generic', title: `打开网页 ${a?.url ?? ''}`, kind: 'other', rawInput: args }
     },
     async execute(args, exec) {
-      const a = args as { url: string; tabId?: string; newTab?: boolean }
+      const a = args as {
+        url: string
+        tabId?: string
+        newTab?: boolean
+        includeSnapshot?: boolean
+        maxElements?: number
+      }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const targetTabId = a.newTab
@@ -310,11 +351,15 @@ export function createPilotBrowserTools(
         x: Math.round(tab.viewport.width / 2),
         y: Math.round(tab.viewport.height / 2),
         label: 'AI 正在打开网页…',
-        durationMs: 180,
+        durationMs: 120,
       })
       manager.revealTabOnce(sessionId, tab.tabId, a.url)
       await manager.navigate(tab, a.url, exec.signal)
       const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+      const snapshot =
+        a.includeSnapshot !== false && !tab.navState.error && !captchaDetected && !tab.pendingDialog
+          ? await captureCompactSnapshotText(tab, { maxElements: a.maxElements ?? 60, signal: exec.signal })
+          : undefined
       if (!captchaDetected) {
         manager.setHud(tab, 'idle', 'AI 操控就绪', 'ai')
         manager.emitCursor(tab, {
@@ -322,7 +367,7 @@ export function createPilotBrowserTools(
           x: tab.cursorPos.x,
           y: tab.cursorPos.y,
           label: 'AI 已就绪',
-          durationMs: 120,
+          durationMs: 100,
         })
       }
       manager.recordAction(tab, 'navigate', `打开 ${tab.navState.title || a.url}`, tab.navState.url || a.url)
@@ -331,6 +376,7 @@ export function createPilotBrowserTools(
         url: tab.navState.url,
         title: tab.navState.title,
         ...(tab.navState.error ? { error: tab.navState.error } : {}),
+        ...(snapshot ? { snapshot } : {}),
         ...(captchaDetected ? { captchaDetected } : {}),
       }
     },
@@ -418,6 +464,7 @@ export function createPilotBrowserTools(
         y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
         clickCount: { type: 'number', description: '1 for single click, 2 for double click.' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after clicking.' },
         tabId: { type: 'string' },
       },
     },
@@ -432,6 +479,7 @@ export function createPilotBrowserTools(
           label: { type: 'string' },
           url: { type: 'string' },
           observed: { type: 'string' },
+          snapshot: { type: 'string' },
           captchaDetected: {
             type: 'object',
             additionalProperties: false,
@@ -451,6 +499,7 @@ export function createPilotBrowserTools(
           label?: string
           url: string
           observed?: string
+          snapshot?: string
           captchaDetected?: { kind: string; reason: string }
         }
         const base = `Clicked ${v.label ? `"${v.label}" ` : ''}at (${v.x}, ${v.y}). Current URL: ${v.url}${v.observed ? ` | Observed: ${v.observed}` : ''}`
@@ -460,7 +509,7 @@ export function createPilotBrowserTools(
             text: `${base}\n[WAITING_HUMAN] 检测到人机验证（${v.captchaDetected.reason}）。已自动暂停 AI 并等待用户在侧边栏手动完成验证，请勿尝试绕过。`,
           }]
         }
-        return [{ type: 'text', text: base }]
+        return [{ type: 'text', text: v.snapshot ? `${base}\n\n${v.snapshot}` : base }]
       },
     },
     presentCall: (args) => {
@@ -474,6 +523,7 @@ export function createPilotBrowserTools(
         y?: number
         button?: 'left' | 'right' | 'middle'
         clickCount?: number
+        withSnapshot?: boolean
         tabId?: string
       }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
@@ -493,9 +543,17 @@ export function createPilotBrowserTools(
         clickCount: a.clickCount,
         signal: exec.signal,
       })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
+      const { delta, captcha } = await computeObservedDeltaWithCaptcha(tab, before, manager.listTabs(sessionId).length, {
+        checkCaptcha: true,
+        signal: exec.signal,
+      })
+      const observed = formatObservedDelta(delta)
       manager.recordAction(tab, 'click', `点击${target.label ? `「${target.label}」` : ` (${target.x}, ${target.y})`}`)
-      const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
+      const captchaDetected = pauseForDetectedCaptcha(manager, tab, captcha)
+      const snapshot =
+        a.withSnapshot === true && !captchaDetected && !tab.pendingDialog
+          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          : undefined
       return {
         clicked: true,
         x: target.x,
@@ -503,6 +561,7 @@ export function createPilotBrowserTools(
         ...(target.label ? { label: target.label } : {}),
         url: tab.page.url(),
         ...(observed ? { observed } : {}),
+        ...(snapshot ? { snapshot } : {}),
         ...(captchaDetected ? { captchaDetected } : {}),
       }
     },
@@ -519,6 +578,7 @@ export function createPilotBrowserTools(
         ref: { type: 'string', description: 'Optional element ref to focus first.' },
         clear: { type: 'boolean', description: 'Clear existing input before typing.' },
         submit: { type: 'boolean', description: 'Press Enter after typing.' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after typing.' },
         tabId: { type: 'string' },
       },
       required: ['text'],
@@ -532,12 +592,14 @@ export function createPilotBrowserTools(
           length: { type: 'number' },
           submitted: { type: 'boolean' },
           observed: { type: 'string' },
+          snapshot: { type: 'string' },
         },
         required: ['typed', 'length', 'submitted'],
       },
       render: (_args, val) => {
-        const v = val as { length: number; submitted: boolean; observed?: string }
-        return [{ type: 'text', text: `Typed ${v.length} character(s)${v.submitted ? ' and pressed Enter' : ''}.${v.observed ? ` | Observed: ${v.observed}` : ''}` }]
+        const v = val as { length: number; submitted: boolean; observed?: string; snapshot?: string }
+        const base = `Typed ${v.length} character(s)${v.submitted ? ' and pressed Enter' : ''}.${v.observed ? ` | Observed: ${v.observed}` : ''}`
+        return [{ type: 'text', text: v.snapshot ? `${base}\n\n${v.snapshot}` : base }]
       },
     },
     presentCall: (args) => {
@@ -545,7 +607,7 @@ export function createPilotBrowserTools(
       return { card: 'generic', title: `输入文本${a?.ref ? ` -> ${a.ref}` : ''}`, kind: 'other', rawInput: args }
     },
     async execute(args, exec) {
-      const a = args as { text: string; ref?: string; clear?: boolean; submit?: boolean; tabId?: string }
+      const a = args as { text: string; ref?: string; clear?: boolean; submit?: boolean; withSnapshot?: boolean; tabId?: string }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
@@ -563,11 +625,16 @@ export function createPilotBrowserTools(
       })
       const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
       manager.recordAction(tab, 'type', `输入文本${target?.label ? `「${target.label}」` : ''}`, a.text.slice(0, 32))
+      const snapshot =
+        a.withSnapshot === true && !tab.pendingDialog
+          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          : undefined
       return {
         typed: true,
         length: a.text.length,
         submitted: Boolean(a.submit),
         ...(observed ? { observed } : {}),
+        ...(snapshot ? { snapshot } : {}),
       }
     },
   }
@@ -631,6 +698,7 @@ export function createPilotBrowserTools(
         ref: { type: 'string', description: 'Optional scrollable container ref.' },
         x: { type: 'number' },
         y: { type: 'number' },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after scrolling.' },
         tabId: { type: 'string' },
       },
     },
@@ -642,12 +710,14 @@ export function createPilotBrowserTools(
           scrollX: { type: 'number' },
           scrollY: { type: 'number' },
           maxScrollY: { type: 'number' },
+          snapshot: { type: 'string' },
         },
         required: ['scrollX', 'scrollY', 'maxScrollY'],
       },
       render: (_args, val) => {
-        const v = val as { scrollX: number; scrollY: number; maxScrollY: number }
-        return [{ type: 'text', text: `Scrolled to (${v.scrollX}, ${v.scrollY}) / maxY=${v.maxScrollY}.` }]
+        const v = val as { scrollX: number; scrollY: number; maxScrollY: number; snapshot?: string }
+        const base = `Scrolled to (${v.scrollX}, ${v.scrollY}) / maxY=${v.maxScrollY}.`
+        return [{ type: 'text', text: v.snapshot ? `${base}\n\n${v.snapshot}` : base }]
       },
     },
     presentCall: (args) => {
@@ -661,6 +731,7 @@ export function createPilotBrowserTools(
         ref?: string
         x?: number
         y?: number
+        withSnapshot?: boolean
         tabId?: string
       }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
@@ -679,7 +750,14 @@ export function createPilotBrowserTools(
         signal: exec.signal,
       })
       manager.recordAction(tab, 'scroll', `向${a.direction === 'up' ? '上' : a.direction === 'left' ? '左' : a.direction === 'right' ? '右' : '下'}滚动`)
-      return res
+      const snapshot =
+        a.withSnapshot === true && !tab.pendingDialog
+          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          : undefined
+      return {
+        ...res,
+        ...(snapshot ? { snapshot } : {}),
+      }
     },
   }
 
@@ -1232,7 +1310,7 @@ export function createPilotBrowserTools(
 
   const batchTool: ToolDefinitionLike = {
     name: 'pilot_browser_batch',
-    description: 'Execute up to 12 sequential browser actions (click, type, press, hover, scroll, select_option, wait) in a single turn. Stops immediately on error, dialog, user takeover, or CAPTCHA.',
+    description: 'Execute up to 12 sequential browser actions (open, click, type, press, hover, scroll, select_option, wait) in a single turn. Stops immediately on error, dialog, user takeover, or CAPTCHA.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1245,7 +1323,8 @@ export function createPilotBrowserTools(
             type: 'object',
             additionalProperties: false,
             properties: {
-              action: { type: 'string', enum: ['click', 'type', 'press', 'hover', 'scroll', 'select_option', 'wait'] },
+              action: { type: 'string', enum: ['open', 'click', 'type', 'press', 'hover', 'scroll', 'select_option', 'wait'] },
+              url: { type: 'string' },
               ref: { type: 'string' },
               x: { type: 'number' },
               y: { type: 'number' },
@@ -1263,6 +1342,7 @@ export function createPilotBrowserTools(
             required: ['action'],
           },
         },
+        withSnapshot: { type: 'boolean', description: 'If true, append a compact snapshot with refreshed [eN] refs after the batch completes.' },
         tabId: { type: 'string' },
       },
       required: ['steps'],
@@ -1277,13 +1357,15 @@ export function createPilotBrowserTools(
           stoppedReason: { type: 'string' },
           results: { type: 'array', items: { type: 'string' } },
           observed: { type: 'string' },
+          snapshot: { type: 'string' },
         },
         required: ['completed', 'total', 'results'],
       },
       render: (_args, val) => {
-        const v = val as { completed: number; total: number; stoppedReason?: string; results: string[]; observed?: string }
+        const v = val as { completed: number; total: number; stoppedReason?: string; results: string[]; observed?: string; snapshot?: string }
         const header = `Batch ${v.completed}/${v.total}${v.stoppedReason ? ` (stopped: ${v.stoppedReason})` : ''}${v.observed ? ` | Observed: ${v.observed}` : ''}`
-        return [{ type: 'text', text: `${header}\n${v.results.map((r, i) => `${i + 1}. ${r}`).join('\n')}` }]
+        const body = `${header}\n${v.results.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+        return [{ type: 'text', text: v.snapshot ? `${body}\n\n${v.snapshot}` : body }]
       },
     },
     presentCall: (args) => ({
@@ -1294,7 +1376,8 @@ export function createPilotBrowserTools(
     async execute(args, exec) {
       const a = args as {
         steps: Array<{
-          action: 'click' | 'type' | 'press' | 'hover' | 'scroll' | 'select_option' | 'wait'
+          action: 'open' | 'click' | 'type' | 'press' | 'hover' | 'scroll' | 'select_option' | 'wait'
+          url?: string
           ref?: string
           x?: number
           y?: number
@@ -1309,6 +1392,7 @@ export function createPilotBrowserTools(
           ms?: number
           selector?: string
         }>
+        withSnapshot?: boolean
         tabId?: string
       }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
@@ -1335,8 +1419,13 @@ export function createPilotBrowserTools(
           stoppedReason = `dialog(${tab.pendingDialog.info.type})`
           break
         }
+        const prevStepUrl = tab.page.isClosed() ? '' : tab.page.url()
         try {
-          if (step.action === 'click') {
+          if (step.action === 'open') {
+            if (!step.url) throw new Error('open 缺少 url')
+            await manager.navigate(tab, step.url, exec.signal)
+            results.push(`opened ${tab.navState.url || step.url}`)
+          } else if (step.action === 'click') {
             const target = await resolveTargetPoint(tab, step, exec.signal)
             await aiClick(manager, tab, { x: target.x, y: target.y, bbox: target.bbox, label: target.label, signal: exec.signal })
             results.push(`clicked ${step.ref ?? `(${target.x},${target.y})`}`)
@@ -1368,10 +1457,13 @@ export function createPilotBrowserTools(
             if (step.selector) await raceWithSignal(tab.page.waitForSelector(step.selector, { state: 'visible', timeout: 8000 }), exec.signal)
             results.push('waited')
           }
-          const captcha = await maybePauseForCaptcha(manager, tab, exec.signal)
-          if (captcha) {
-            stoppedReason = `captcha(${captcha.kind})`
-            break
+          const nextStepUrl = tab.page.isClosed() ? '' : tab.page.url()
+          if (step.action === 'open' || step.submit === true || nextStepUrl !== prevStepUrl) {
+            const captcha = await maybePauseForCaptcha(manager, tab, exec.signal)
+            if (captcha) {
+              stoppedReason = `captcha(${captcha.kind})`
+              break
+            }
           }
         } catch (err) {
           stoppedReason = err instanceof Error ? err.message : String(err)
@@ -1379,7 +1471,19 @@ export function createPilotBrowserTools(
         }
       }
 
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
+      const { delta, captcha } = await computeObservedDeltaWithCaptcha(tab, before, manager.listTabs(sessionId).length, {
+        checkCaptcha: true,
+        signal: exec.signal,
+      })
+      const observed = formatObservedDelta(delta)
+      const captchaDetected = pauseForDetectedCaptcha(manager, tab, captcha)
+      if (captchaDetected && !stoppedReason) {
+        stoppedReason = `captcha(${captchaDetected.kind})`
+      }
+      const snapshot =
+        a.withSnapshot === true && !stoppedReason && !tab.pendingDialog
+          ? await captureCompactSnapshotText(tab, { settleMs: 60, signal: exec.signal })
+          : undefined
       manager.recordAction(tab, 'batch', `批量执行 ${results.length}/${a.steps.length} 步`, stoppedReason)
       return {
         completed: results.length,
@@ -1387,6 +1491,7 @@ export function createPilotBrowserTools(
         ...(stoppedReason ? { stoppedReason } : {}),
         results,
         ...(observed ? { observed } : {}),
+        ...(snapshot ? { snapshot } : {}),
       }
     },
   }
@@ -1599,9 +1704,13 @@ export function createPilotBrowserTools(
         stepDelayMs: a.stepDelayMs,
         signal: exec.signal,
       })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
+      const { delta, captcha } = await computeObservedDeltaWithCaptcha(tab, before, manager.listTabs(sessionId).length, {
+        checkCaptcha: true,
+        signal: exec.signal,
+      })
+      const observed = formatObservedDelta(delta)
       manager.recordAction(tab, 'draw', `绘制 ${drawRes.strokeCount} 条曲线 (${drawRes.totalPoints} 点)`)
-      await maybePauseForCaptcha(manager, tab, exec.signal)
+      pauseForDetectedCaptcha(manager, tab, captcha)
       return {
         drew: true,
         strokeCount: drawRes.strokeCount,

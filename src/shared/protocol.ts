@@ -15,6 +15,7 @@ export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
 export type ViewportMode = 'desktop' | 'responsive' | 'mobile' | 'tablet'
 export type ProfileMode = 'shared' | 'session' | 'ephemeral'
 export type ScreencastFormat = 'webp' | 'jpeg'
+export type ActionSpeedMode = 'fast' | 'smooth'
 
 export interface PilotBrowserSettings {
   readonly homepage: string
@@ -22,6 +23,7 @@ export interface PilotBrowserSettings {
   readonly viewportMode: ViewportMode
   readonly profileMode: ProfileMode
   readonly screencastFormat: ScreencastFormat
+  readonly actionSpeed: ActionSpeedMode
   readonly executablePath: string
   readonly proxyServer: string
   readonly screencastQuality: number
@@ -41,6 +43,7 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   viewportMode: 'desktop',
   profileMode: 'shared',
   screencastFormat: 'webp',
+  actionSpeed: 'fast',
   executablePath: '',
   proxyServer: '',
   screencastQuality: 80,

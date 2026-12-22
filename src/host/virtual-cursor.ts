@@ -14,7 +14,80 @@ import { dispatchInsertText, dispatchKeyEvent, dispatchMouseEvent } from './inpu
 
 const INPUT_TIMEOUT_MS = 4_000
 const DRAG_STEP_TIMEOUT_MS = 3_000
-const FRAME_CAPTURE_TIMEOUT_MS = 1_500
+
+interface ActionTimings {
+  readonly clickPreMs: number
+  readonly clickPostMs: number
+  readonly hoverPreMs: number
+  readonly hoverPostMs: number
+  readonly typePostMs: number
+  readonly typeSubmitPostMs: number
+  readonly scrollPostMs: number
+  readonly pressPostMs: number
+  readonly dragPreMs: number
+  readonly dragStepMs: number
+  readonly dragPostMs: number
+  readonly drawStartMs: number
+  readonly drawInterStrokeMs: number
+  readonly drawDefaultStepMs: number
+}
+
+function getActionTimings(manager: BrowserSessionManager, tab: ManagedTab): ActionTimings {
+  const fast = manager.getSettings().actionSpeed !== 'smooth'
+  const hasViewer = manager.hasTabListeners(tab)
+  if (!hasViewer) {
+    return {
+      clickPreMs: 0,
+      clickPostMs: fast ? 20 : 40,
+      hoverPreMs: 0,
+      hoverPostMs: 15,
+      typePostMs: fast ? 20 : 40,
+      typeSubmitPostMs: fast ? 60 : 120,
+      scrollPostMs: fast ? 40 : 100,
+      pressPostMs: fast ? 25 : 80,
+      dragPreMs: 0,
+      dragStepMs: fast ? 10 : 25,
+      dragPostMs: fast ? 30 : 100,
+      drawStartMs: 0,
+      drawInterStrokeMs: fast ? 15 : 40,
+      drawDefaultStepMs: fast ? 4 : 8,
+    }
+  }
+  if (fast) {
+    return {
+      clickPreMs: 45,
+      clickPostMs: 30,
+      hoverPreMs: 40,
+      hoverPostMs: 20,
+      typePostMs: 25,
+      typeSubmitPostMs: 80,
+      scrollPostMs: 50,
+      pressPostMs: 30,
+      dragPreMs: 45,
+      dragStepMs: 12,
+      dragPostMs: 40,
+      drawStartMs: 25,
+      drawInterStrokeMs: 20,
+      drawDefaultStepMs: 4,
+    }
+  }
+  return {
+    clickPreMs: 180,
+    clickPostMs: 100,
+    hoverPreMs: 160,
+    hoverPostMs: 50,
+    typePostMs: 70,
+    typeSubmitPostMs: 150,
+    scrollPostMs: 120,
+    pressPostMs: 80,
+    dragPreMs: 150,
+    dragStepMs: 28,
+    dragPostMs: 100,
+    drawStartMs: 70,
+    drawInterStrokeMs: 40,
+    drawDefaultStepMs: 8,
+  }
+}
 
 function assertNoPendingDialog(tab: ManagedTab): void {
   if (tab.pendingDialog) {
@@ -22,17 +95,9 @@ function assertNoPendingDialog(tab: ManagedTab): void {
   }
 }
 
-async function bestEffortCaptureFrame(
-  tab: ManagedTab,
-  signal?: AbortSignal,
-  timeoutMs = FRAME_CAPTURE_TIMEOUT_MS,
-): Promise<void> {
-  if (tab.page.isClosed() || tab.pendingDialog) return
-  try {
-    await raceWithTimeoutAndSignal(tab.screencast.captureSnapshotFrame(), timeoutMs, 'captureSnapshotFrame', signal)
-  } catch (err) {
-    if (signal?.aborted) throw err
-  }
+function triggerBestEffortFrame(tab: ManagedTab): void {
+  if (tab.page.isClosed() || tab.pendingDialog || !tab.screencast.isVisible()) return
+  void tab.screencast.captureSnapshotFrame()
 }
 
 function resetAiHud(manager: BrowserSessionManager, tab: ManagedTab): void {
@@ -74,12 +139,15 @@ export async function aiClick(
     readonly label?: string
     readonly button?: MouseButtonKind
     readonly clickCount?: number
+    readonly skipPostSleep?: boolean
+    readonly skipPostFrame?: boolean
     readonly signal?: AbortSignal
   },
 ): Promise<void> {
   const button = opts.button ?? 'left'
   const clickCount = Math.max(1, Math.min(3, opts.clickCount ?? 1))
   const desc = opts.label ? `「${opts.label}」` : `(${opts.x}, ${opts.y})`
+  const timings = getActionTimings(manager, tab)
   assertNoPendingDialog(tab)
 
   manager.setHud(tab, 'acting', `正在点击${desc}…`, 'ai')
@@ -90,9 +158,11 @@ export async function aiClick(
       y: opts.y,
       bbox: opts.bbox,
       label: opts.label,
-      durationMs: 220,
+      durationMs: Math.max(40, timings.clickPreMs),
     })
-    await sleepWithSignal(220, opts.signal)
+    if (timings.clickPreMs > 0) {
+      await sleepWithSignal(timings.clickPreMs, opts.signal)
+    }
 
     manager.emitCursor(tab, {
       action: 'click',
@@ -101,7 +171,7 @@ export async function aiClick(
       bbox: opts.bbox,
       label: opts.label,
       button,
-      durationMs: 260,
+      durationMs: 180,
     })
 
     const moveRes = await raceWithDialogOrTimeout(
@@ -144,13 +214,17 @@ export async function aiClick(
       if (upRes.status === 'dialog' || upRes.status === 'timeout') return
     }
 
-    await sleepWithSignal(120, opts.signal)
-    await bestEffortCaptureFrame(tab, opts.signal)
-    setTimeout(() => {
-      if (!tab.page.isClosed() && !tab.pendingDialog) {
-        void tab.screencast.captureSnapshotFrame()
+    if (!opts.skipPostSleep && timings.clickPostMs > 0) {
+      await sleepWithSignal(timings.clickPostMs, opts.signal)
+    }
+    if (!opts.skipPostFrame) {
+      triggerBestEffortFrame(tab)
+      if (manager.hasTabListeners(tab)) {
+        setTimeout(() => {
+          triggerBestEffortFrame(tab)
+        }, 220).unref?.()
       }
-    }, 350).unref?.()
+    }
   } finally {
     resetAiHud(manager, tab)
   }
@@ -168,6 +242,7 @@ export async function aiHover(
   },
 ): Promise<void> {
   const desc = opts.label ? `「${opts.label}」` : `(${opts.x}, ${opts.y})`
+  const timings = getActionTimings(manager, tab)
   manager.setHud(tab, 'acting', `正在悬停${desc}…`, 'ai')
   try {
     manager.emitCursor(tab, {
@@ -176,9 +251,11 @@ export async function aiHover(
       y: opts.y,
       bbox: opts.bbox,
       label: opts.label,
-      durationMs: 200,
+      durationMs: Math.max(40, timings.hoverPreMs),
     })
-    await sleepWithSignal(200, opts.signal)
+    if (timings.hoverPreMs > 0) {
+      await sleepWithSignal(timings.hoverPreMs, opts.signal)
+    }
     const moveRes = await raceWithDialogOrTimeout(
       dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.x, y: opts.y, button: 'none', buttons: 0 }, tab.viewport),
       tab,
@@ -188,8 +265,10 @@ export async function aiHover(
     )
     if (moveRes.status === 'dialog') return
     if (moveRes.status === 'timeout') throw createTimeoutError('hover:move', INPUT_TIMEOUT_MS)
-    await sleepWithSignal(60, opts.signal)
-    await bestEffortCaptureFrame(tab, opts.signal)
+    if (timings.hoverPostMs > 0) {
+      await sleepWithSignal(timings.hoverPostMs, opts.signal)
+    }
+    triggerBestEffortFrame(tab)
   } finally {
     resetAiHud(manager, tab)
   }
@@ -207,12 +286,15 @@ export async function aiType(
   },
 ): Promise<void> {
   assertNoPendingDialog(tab)
+  const timings = getActionTimings(manager, tab)
   if (opts.target) {
     await aiClick(manager, tab, {
       x: opts.target.x,
       y: opts.target.y,
       bbox: opts.target.bbox,
       label: opts.target.label,
+      skipPostSleep: true,
+      skipPostFrame: true,
       signal: opts.signal,
     })
     if (tab.pendingDialog) return
@@ -284,12 +366,14 @@ export async function aiType(
         opts.signal,
       )
       if (eku.status === 'dialog') return
-      await sleepWithSignal(150, opts.signal)
-    } else {
-      await sleepWithSignal(80, opts.signal)
+      if (timings.typeSubmitPostMs > 0) {
+        await sleepWithSignal(timings.typeSubmitPostMs, opts.signal)
+      }
+    } else if (timings.typePostMs > 0) {
+      await sleepWithSignal(timings.typePostMs, opts.signal)
     }
 
-    await bestEffortCaptureFrame(tab, opts.signal)
+    triggerBestEffortFrame(tab)
   } finally {
     resetAiHud(manager, tab)
   }
@@ -316,6 +400,7 @@ export async function aiScroll(
   const dirLabel =
     opts.direction === 'up' ? '向上' : opts.direction === 'down' ? '向下' : opts.direction === 'left' ? '向左' : '向右'
 
+  const timings = getActionTimings(manager, tab)
   manager.setHud(tab, 'acting', `正在${dirLabel}滚动${opts.target?.label ? `「${opts.target.label}」` : '页面'}…`, 'ai')
   try {
     manager.emitCursor(tab, {
@@ -345,8 +430,10 @@ export async function aiScroll(
     if (wheelRes.status === 'timeout') {
       throw createTimeoutError('scroll:wheel', INPUT_TIMEOUT_MS)
     }
-    await sleepWithSignal(150, opts.signal)
-    await bestEffortCaptureFrame(tab, opts.signal)
+    if (timings.scrollPostMs > 0) {
+      await sleepWithSignal(timings.scrollPostMs, opts.signal)
+    }
+    triggerBestEffortFrame(tab)
 
     if (tab.page.isClosed() || tab.pendingDialog) {
       return { scrollX: 0, scrollY: 0, maxScrollY: 0 }
@@ -378,6 +465,7 @@ export async function aiPress(
   opts: { readonly key: string; readonly signal?: AbortSignal },
 ): Promise<void> {
   assertNoPendingDialog(tab)
+  const timings = getActionTimings(manager, tab)
   manager.setHud(tab, 'acting', `正在按下 ${opts.key}…`, 'ai')
   try {
     manager.emitCursor(tab, {
@@ -395,8 +483,10 @@ export async function aiPress(
     )
     if (res.status === 'dialog') return
     if (res.status === 'timeout') throw createTimeoutError('press', INPUT_TIMEOUT_MS)
-    await sleepWithSignal(100, opts.signal)
-    await bestEffortCaptureFrame(tab, opts.signal)
+    if (timings.pressPostMs > 0) {
+      await sleepWithSignal(timings.pressPostMs, opts.signal)
+    }
+    triggerBestEffortFrame(tab)
   } finally {
     resetAiHud(manager, tab)
   }
@@ -412,6 +502,7 @@ export async function aiDrag(
   },
 ): Promise<void> {
   assertNoPendingDialog(tab)
+  const timings = getActionTimings(manager, tab)
   manager.setHud(tab, 'acting', `正在拖拽${opts.from.label ? `「${opts.from.label}」` : ''}…`, 'ai')
   let pressed = false
   let lastX = opts.from.x
@@ -423,9 +514,11 @@ export async function aiDrag(
       y: opts.from.y,
       bbox: opts.from.bbox,
       label: opts.from.label || '拖拽起点',
-      durationMs: 180,
+      durationMs: Math.max(40, timings.dragPreMs),
     })
-    await sleepWithSignal(180, opts.signal)
+    if (timings.dragPreMs > 0) {
+      await sleepWithSignal(timings.dragPreMs, opts.signal)
+    }
     const move0 = await raceWithDialogOrTimeout(
       dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: opts.from.x, y: opts.from.y, button: 'none', buttons: 0 }, tab.viewport),
       tab,
@@ -465,7 +558,9 @@ export async function aiDrag(
       )
       if (stepRes.status === 'dialog') break
       if (stepRes.status === 'timeout') throw createTimeoutError('drag:move', DRAG_STEP_TIMEOUT_MS)
-      await sleepWithSignal(30, opts.signal)
+      if (timings.dragStepMs > 0) {
+        await sleepWithSignal(timings.dragStepMs, opts.signal)
+      }
     }
     manager.emitCursor(tab, {
       action: 'move',
@@ -485,8 +580,10 @@ export async function aiDrag(
     }
     resetAiHud(manager, tab)
   }
-  await sleepWithSignal(120, opts.signal)
-  await bestEffortCaptureFrame(tab, opts.signal)
+  if (timings.dragPostMs > 0) {
+    await sleepWithSignal(timings.dragPostMs, opts.signal)
+  }
+  triggerBestEffortFrame(tab)
 }
 
 export async function aiDrawCurve(
@@ -500,9 +597,10 @@ export async function aiDrawCurve(
   },
 ): Promise<{ readonly strokeCount: number; readonly totalPoints: number }> {
   assertNoPendingDialog(tab)
+  const timings = getActionTimings(manager, tab)
   const button: MouseButtonKind = opts.button === 'right' || opts.button === 'middle' ? opts.button : 'left'
   const mask = buttonMask(button)
-  const stepDelayMs = Math.max(0, Math.min(40, Math.round(opts.stepDelayMs ?? 8)))
+  const stepDelayMs = Math.max(0, Math.min(40, Math.round(opts.stepDelayMs ?? timings.drawDefaultStepMs)))
   let strokeCount = 0
   let totalPoints = 0
 
@@ -524,9 +622,11 @@ export async function aiDrawCurve(
         x: start.x,
         y: start.y,
         label: stroke.label || `绘制曲线 ${sIdx + 1}/${opts.strokes.length}`,
-        durationMs: 120,
+        durationMs: Math.max(30, timings.drawStartMs),
       })
-      await sleepWithSignal(80, opts.signal)
+      if (timings.drawStartMs > 0) {
+        await sleepWithSignal(timings.drawStartMs, opts.signal)
+      }
 
       const move0 = await raceWithDialogOrTimeout(
         dispatchMouseEvent(tab.cdp, { type: 'mouse', action: 'move', x: start.x, y: start.y, button: 'none', buttons: 0 }, tab.viewport),
@@ -594,12 +694,12 @@ export async function aiDrawCurve(
       }
       strokeCount += 1
       if (tab.pendingDialog) break
-      if (sIdx < opts.strokes.length - 1) {
-        await sleepWithSignal(40, opts.signal)
+      if (sIdx < opts.strokes.length - 1 && timings.drawInterStrokeMs > 0) {
+        await sleepWithSignal(timings.drawInterStrokeMs, opts.signal)
       }
     }
 
-    await bestEffortCaptureFrame(tab, opts.signal)
+    triggerBestEffortFrame(tab)
     return { strokeCount, totalPoints }
   } finally {
     resetAiHud(manager, tab)

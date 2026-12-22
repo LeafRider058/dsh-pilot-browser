@@ -127,7 +127,7 @@ export function apply(ctx: HostContextLike): void {
   const syncTabVisibility = async (tab: ManagedTab): Promise<void> => {
     const viewers = activeTabViewers.get(tab.key)
     if (!viewers || viewers.size === 0) {
-      await tab.screencast.setVisible(true)
+      await tab.screencast.setVisible(false)
       return
     }
     const anyVisible = [...viewers].some((sock) => viewerVisibility.get(sock) !== false)
@@ -340,7 +340,9 @@ export function apply(ctx: HostContextLike): void {
       registerSessionViewer(tab.sessionId)
       bindToTab(tab)
       sendAttached(tab.sessionId, tab)
-      void syncTabVisibility(tab).then(() => tab.screencast.captureSnapshotFrame())
+      void syncTabVisibility(tab).then(() => {
+        void tab.screencast.captureSnapshotFrame()
+      })
     }
 
     ws.on('message', (raw, isBinary) => {
@@ -421,12 +423,12 @@ export function apply(ctx: HostContextLike): void {
               followEntry = { sessionId: msg.sessionId, entry }
             }
             sendAttached(msg.sessionId, tab)
+            await syncTabVisibility(tab)
             const targetUrl = msg.initialUrl || (!tab.navState.url ? settingsStore.get().homepage : '')
             if (!adopted && targetUrl && !tab.navState.url) {
               await manager.navigate(tab, targetUrl)
             } else {
-              await syncTabVisibility(tab)
-              await tab.screencast.captureSnapshotFrame()
+              void tab.screencast.captureSnapshotFrame()
             }
             return
           }

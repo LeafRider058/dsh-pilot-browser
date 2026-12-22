@@ -15,16 +15,19 @@ export interface ScreencastOptions {
   readonly getFormat?: () => ScreencastFormat
   readonly hasSubscribers?: () => boolean
   readonly isActive?: () => boolean
+  readonly initialVisible?: boolean
   readonly onFrame: (encodedFrame: Uint8Array) => void
 }
 
 const MAX_IN_FLIGHT = 2
 const ACK_TIMEOUT_MS = 500
-const DEFERRED_FLUSH_MS = 180
+const DEFERRED_FLUSH_MS = 45
 const WATCHDOG_INTERVAL_MS = 1000
 const ACTIVE_STALL_MS = 900
 const SCREENSHOT_TIMEOUT_MS = 2000
 const SCREENCAST_CMD_TIMEOUT_MS = 3000
+const STREAM_MAX_WIDTH = 1280
+const STREAM_MAX_HEIGHT = 1440
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -173,7 +176,12 @@ export class ScreencastController {
     this.hasSubscribers = options.hasSubscribers
     this.isActive = options.isActive
     this.onFrame = options.onFrame
+    this.visible = options.initialVisible ?? true
     this.cdp.on('Page.screencastFrame', this.handleScreencastFrame)
+  }
+
+  isVisible(): boolean {
+    return this.visible
   }
 
   async start(): Promise<void> {
@@ -189,8 +197,8 @@ export class ScreencastController {
         this.cdp.send('Page.startScreencast', {
           format: format as 'jpeg',
           quality,
-          maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
-          maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
+          maxWidth: Math.max(320, Math.min(STREAM_MAX_WIDTH, Math.round(vp.width))),
+          maxHeight: Math.max(240, Math.min(STREAM_MAX_HEIGHT, Math.round(vp.height))),
           everyNthFrame: 1,
         }),
         SCREENCAST_CMD_TIMEOUT_MS,
@@ -203,8 +211,8 @@ export class ScreencastController {
             this.cdp.send('Page.startScreencast', {
               format: 'jpeg',
               quality,
-              maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
-              maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
+              maxWidth: Math.max(320, Math.min(STREAM_MAX_WIDTH, Math.round(vp.width))),
+              maxHeight: Math.max(240, Math.min(STREAM_MAX_HEIGHT, Math.round(vp.height))),
               everyNthFrame: 1,
             }),
             SCREENCAST_CMD_TIMEOUT_MS,
@@ -233,12 +241,15 @@ export class ScreencastController {
   async setVisible(visible: boolean): Promise<void> {
     if (this.disposed) return
     if (visible) {
+      const wasVisible = this.visible
       this.visible = true
       this.ensureWatchdog()
       if (!this.running) {
         await this.start()
       }
-      await this.captureSnapshotFrame()
+      if (!wasVisible || !this.lastFrameAt) {
+        await this.captureSnapshotFrame()
+      }
       return
     }
     if (!this.visible) return

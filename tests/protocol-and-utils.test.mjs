@@ -562,6 +562,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(store.get().profileMode, 'shared')
     assert.equal(store.get().progressiveTools, false)
     assert.equal(store.get().screencastFormat, 'webp')
+    assert.equal(store.get().actionSpeed, 'fast')
     assert.equal(store.get().headless, true)
     assert.equal(store.get().idleSleepMinutes, 15)
     assert.equal(store.get().subagentInheritance, true)
@@ -571,6 +572,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
       viewportMode: 'responsive',
       profileMode: 'session',
       screencastFormat: 'jpeg',
+      actionSpeed: 'smooth',
       screencastQuality: 120,
       headless: false,
       cdpEndpoint: 'http://127.0.0.1:9222',
@@ -584,6 +586,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(updated.viewportMode, 'responsive')
     assert.equal(updated.profileMode, 'session')
     assert.equal(updated.screencastFormat, 'jpeg')
+    assert.equal(updated.actionSpeed, 'smooth')
     assert.equal(updated.screencastQuality, 95)
     assert.equal(updated.headless, false)
     assert.equal(updated.cdpEndpoint, 'http://127.0.0.1:9222')
@@ -597,6 +600,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(reloaded.get().viewportMode, 'responsive')
     assert.equal(reloaded.get().profileMode, 'session')
     assert.equal(reloaded.get().screencastFormat, 'jpeg')
+    assert.equal(reloaded.get().actionSpeed, 'smooth')
     assert.equal(reloaded.get().screencastQuality, 95)
     assert.equal(reloaded.get().headless, false)
     assert.equal(reloaded.get().idleSleepMinutes, 240)
@@ -607,6 +611,7 @@ test('SettingsStore persists, clamps, and resets settings cleanly', () => {
     assert.equal(reset.viewportMode, 'desktop')
     assert.equal(reset.profileMode, 'shared')
     assert.equal(reset.screencastFormat, 'webp')
+    assert.equal(reset.actionSpeed, 'fast')
     assert.equal(reset.headless, true)
     assert.equal(reset.idleSleepMinutes, 15)
     assert.equal(reset.subagentInheritance, true)
@@ -821,7 +826,9 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
                 ? 'session'
                 : h.props.value === 'webp'
                   ? 'jpeg'
-                  : 'baidu')
+                  : h.props.value === 'fast'
+                    ? 'smooth'
+                    : 'baidu')
           : 'https://example.org'
     const ev = {
       currentTarget: isCheckbox ? { checked: false } : { value: nextVal },
@@ -844,6 +851,7 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
   assert.equal(settingsState.viewportMode, 'responsive')
   assert.equal(settingsState.profileMode, 'session')
   assert.equal(settingsState.screencastFormat, 'jpeg')
+  assert.equal(settingsState.actionSpeed, 'smooth')
   assert.equal(settingsState.idleSleepMinutes, 30)
   assert.equal(settingsState.screencastQuality, 90)
   assert.equal(settingsState.showVirtualCursor, false)
@@ -1250,4 +1258,35 @@ test('dispatchMouseEvent emits buttons bitmask for drag/curve compatibility', as
   assert.equal(calls[0].params.buttons, 1)
   assert.equal(calls[1].params.buttons, 1)
   assert.equal(calls[2].params.buttons, 0)
+})
+
+test('ScreencastController respects initialVisible=false and caps stream resolution', async () => {
+  const cdpCalls = []
+  const fakeCdp = {
+    on() {},
+    off() {},
+    async send(method, params) {
+      cdpCalls.push({ method, params })
+      if (method === 'Page.captureScreenshot') {
+        return { data: Buffer.from([0xff, 0xd8, 0x01]).toString('base64') }
+      }
+      return {}
+    },
+  }
+  const sc = new ScreencastController({
+    cdp: fakeCdp,
+    getViewport: () => ({ width: 1366, height: 1951 }),
+    initialVisible: false,
+    onFrame: () => {},
+  })
+  assert.equal(sc.isVisible(), false)
+  await sc.start()
+  assert.equal(cdpCalls.length, 0, 'hidden screencast must not start streaming')
+  await sc.setVisible(true)
+  assert.equal(sc.isVisible(), true)
+  const startCall = cdpCalls.find((c) => c.method === 'Page.startScreencast')
+  assert.ok(startCall, 'expected Page.startScreencast after setVisible(true)')
+  assert.ok(startCall.params.maxWidth <= 1280, `expected maxWidth <= 1280, got ${startCall.params.maxWidth}`)
+  assert.ok(startCall.params.maxHeight <= 1440, `expected maxHeight <= 1440, got ${startCall.params.maxHeight}`)
+  await sc.dispose()
 })
