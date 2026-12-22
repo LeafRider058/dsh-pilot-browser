@@ -67,11 +67,19 @@ export class AgentStatusTracker {
   private readonly parentSessionMap = new Map<string, string>()
   private readonly thinkingBuffer = new Map<string, string>()
   private readonly lastEmitAt = new Map<string, number>()
+  private readonly lastStatus = new Map<string, 'idle' | 'running'>()
+  private readonly lastClaimedTurn = new Map<string, number>()
+  private readonly bumpedOnRunning = new Map<string, boolean>()
 
   private readonly manager: BrowserSessionManager
 
   constructor(manager: BrowserSessionManager) {
     this.manager = manager
+  }
+
+  private isSubagent(sid: string, agent?: AgentLike): boolean {
+    if (resolveParentSessionId(agent)) return true
+    return this.resolveRootSessionId(sid) !== sid
   }
 
   recordParentLink(childSessionId: string, parentSessionId: string): void {
@@ -140,16 +148,30 @@ export class AgentStatusTracker {
       this.agents.delete(sid)
       this.thinkingBuffer.delete(sid)
       this.lastEmitAt.delete(sid)
+      this.lastStatus.delete(sid)
+      this.lastClaimedTurn.delete(sid)
+      this.bumpedOnRunning.delete(sid)
       void this.manager.closeSession(sid)
     })
 
     add('agent/status', (payload: { agent?: AgentLike; status?: 'idle' | 'running' } | undefined) => {
       const sid = resolveAgentSessionId(payload?.agent)
       if (!sid || !payload?.status) return
-      if (payload.agent) this.agents.set(sid, payload.agent)
+      if (payload.agent) {
+        this.agents.set(sid, payload.agent)
+        const parent = resolveParentSessionId(payload.agent)
+        if (parent) this.recordParentLink(sid, parent)
+      }
+
+      const prev = this.lastStatus.get(sid)
+      this.lastStatus.set(sid, payload.status)
 
       const tabs = this.manager.getSessionTabs(sid)
       if (payload.status === 'running') {
+        if (prev !== 'running' && !this.isSubagent(sid, payload.agent)) {
+          this.bumpedOnRunning.set(sid, true)
+          this.manager.beginTurnReveal?.(sid)
+        }
         this.thinkingBuffer.set(sid, '')
         for (const tab of tabs) {
           if (tab.pausedByUser) continue
@@ -166,12 +188,37 @@ export class AgentStatusTracker {
         return
       }
 
+      this.bumpedOnRunning.set(sid, false)
       this.thinkingBuffer.delete(sid)
       for (const tab of tabs) {
         if (tab.pausedByUser || tab.hud.phase === 'waiting_human') continue
         this.manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
         this.manager.setHud(tab, 'idle', '就绪 · 自由浏览模式', 'human')
       }
+    })
+
+    add('agent/inbox/claimed', (payload: { agent?: AgentLike; message?: unknown; turn?: number } | undefined) => {
+      const sid = resolveAgentSessionId(payload?.agent)
+      if (!sid) return
+      if (payload?.agent) {
+        this.agents.set(sid, payload.agent)
+        const parent = resolveParentSessionId(payload.agent)
+        if (parent) this.recordParentLink(sid, parent)
+      }
+      if (this.isSubagent(sid, payload?.agent)) return
+      if (typeof payload?.turn !== 'number') return
+      const prevTurn = this.lastClaimedTurn.get(sid)
+      if (payload.turn === prevTurn) {
+        // Interjection (steer / next-step inside the same turn): do NOT reset auto-reveal
+        return
+      }
+      this.lastClaimedTurn.set(sid, payload.turn)
+      if (this.bumpedOnRunning.get(sid) === true) {
+        this.bumpedOnRunning.set(sid, false)
+        return
+      }
+      // Queued followup rolling straight into a new turn while agent remained running
+      this.manager.beginTurnReveal?.(sid)
     })
 
     add('agent/assistant-stream', (payload: { agent?: AgentLike; frame?: unknown } | undefined) => {
@@ -233,6 +280,9 @@ export class AgentStatusTracker {
       this.parentSessionMap.clear()
       this.thinkingBuffer.clear()
       this.lastEmitAt.clear()
+      this.lastStatus.clear()
+      this.lastClaimedTurn.clear()
+      this.bumpedOnRunning.clear()
     }
   }
 

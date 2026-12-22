@@ -1,7 +1,7 @@
 /** Heuristic detector for visible CAPTCHA / bot-verification interstitials requiring human takeover. */
 
 import type { Page } from 'playwright-core'
-import { raceWithSignal } from './abort-utils.ts'
+import { raceWithTimeoutAndSignal } from './abort-utils.ts'
 
 export type InterstitialKind =
   | 'cloudflare'
@@ -95,7 +95,7 @@ export async function detectInterstitialOnPage(
     return { detected: false }
   }
   try {
-    const signals = await raceWithSignal(
+    const signals = await raceWithTimeoutAndSignal(
       page.evaluate((): RawInterstitialSignals => {
         const isShown = (el: Element): boolean => {
           const style = window.getComputedStyle(el)
@@ -145,6 +145,8 @@ export async function detectInterstitialOnPage(
           matchedWidgets,
         }
       }),
+      2_500,
+      'detectInterstitial',
       signal,
     )
     return classifyInterstitialSignals(signals)

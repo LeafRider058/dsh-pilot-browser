@@ -182,6 +182,7 @@ export type ActionLogKind =
   | 'read'
   | 'screenshot'
   | 'batch'
+  | 'draw'
   | 'pick'
   | 'human'
   | 'system'
@@ -256,6 +257,7 @@ export type ClientMessage =
       readonly x: number
       readonly y: number
       readonly button?: MouseButtonKind
+      readonly buttons?: number
       readonly clickCount?: number
       readonly deltaX?: number
       readonly deltaY?: number
@@ -324,7 +326,7 @@ export type HostMessage =
   | { readonly type: 'clipboard_text'; readonly text: string }
   | { readonly type: 'find_result'; readonly query: string; readonly activeIndex: number; readonly total: number }
   | { readonly type: 'context_menu_info'; readonly info: ContextMenuTargetInfo }
-  | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string }
+  | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string; readonly revealSeq?: number }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }
   | { readonly type: 'error'; readonly code: string; readonly message: string }

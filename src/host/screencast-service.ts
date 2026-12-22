@@ -23,6 +23,28 @@ const ACK_TIMEOUT_MS = 500
 const DEFERRED_FLUSH_MS = 180
 const WATCHDOG_INTERVAL_MS = 1000
 const ACTIVE_STALL_MS = 900
+const SCREENSHOT_TIMEOUT_MS = 2000
+const SCREENCAST_CMD_TIMEOUT_MS = 3000
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      promise.catch(() => undefined)
+      reject(new Error(`CDP timeout after ${ms}ms`))
+    }, ms)
+    timer.unref?.()
+    promise.then(
+      (v) => {
+        clearTimeout(timer)
+        resolve(v)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
 
 export class ScreencastController {
   private readonly cdp: CDPSession
@@ -163,24 +185,30 @@ export class ScreencastController {
     const format = this.activeFormatName()
     this.running = true
     try {
-      await this.cdp.send('Page.startScreencast', {
-        format: format as 'jpeg',
-        quality,
-        maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
-        maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
-        everyNthFrame: 1,
-      })
+      await withTimeout(
+        this.cdp.send('Page.startScreencast', {
+          format: format as 'jpeg',
+          quality,
+          maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
+          maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
+          everyNthFrame: 1,
+        }),
+        SCREENCAST_CMD_TIMEOUT_MS,
+      )
     } catch {
       if (format === 'webp' && !this.fallbackToJpeg) {
         this.fallbackToJpeg = true
         try {
-          await this.cdp.send('Page.startScreencast', {
-            format: 'jpeg',
-            quality,
-            maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
-            maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
-            everyNthFrame: 1,
-          })
+          await withTimeout(
+            this.cdp.send('Page.startScreencast', {
+              format: 'jpeg',
+              quality,
+              maxWidth: Math.max(320, Math.min(1920, Math.round(vp.width))),
+              maxHeight: Math.max(240, Math.min(2000, Math.round(vp.height))),
+              everyNthFrame: 1,
+            }),
+            SCREENCAST_CMD_TIMEOUT_MS,
+          )
           return
         } catch {
           // fall through
@@ -196,7 +224,7 @@ export class ScreencastController {
     this.running = false
     if (this.disposed) return
     try {
-      await this.cdp.send('Page.stopScreencast')
+      await withTimeout(this.cdp.send('Page.stopScreencast'), SCREENCAST_CMD_TIMEOUT_MS)
     } catch {
       // ignore if target already closed
     }
@@ -263,10 +291,13 @@ export class ScreencastController {
         try {
           const quality = Math.max(50, Math.min(95, Math.round(this.getQuality())))
           const format = this.activeFormatName()
-          const res = await this.cdp.send('Page.captureScreenshot', {
-            format,
-            quality,
-          }) as { data?: string }
+          const res = await withTimeout(
+            this.cdp.send('Page.captureScreenshot', {
+              format,
+              quality,
+            }) as Promise<{ data?: string }>,
+            SCREENSHOT_TIMEOUT_MS,
+          )
           if (!res?.data || this.disposed || !this.visible) continue
           this.clearDeferred()
           this.seq += 1

@@ -1,7 +1,7 @@
 /** CDP Input Bridge: translates mouse, wheel, keyboard, and IME text events for a ManagedTab. */
 
 import type { CDPSession } from 'playwright-core'
-import type { ClientMessage } from '../shared/protocol.ts'
+import type { ClientMessage, MouseButtonKind } from '../shared/protocol.ts'
 
 type MouseMsg = Extract<ClientMessage, { type: 'mouse' }>
 type KeyMsg = Extract<ClientMessage, { type: 'key' }>
@@ -122,6 +122,13 @@ function virtualKeyCode(key: string, code?: string): number {
   return 0
 }
 
+function buttonToMask(button: MouseButtonKind): number {
+  if (button === 'left') return 1
+  if (button === 'right') return 2
+  if (button === 'middle') return 4
+  return 0
+}
+
 export async function dispatchMouseEvent(
   cdp: CDPSession,
   msg: MouseMsg,
@@ -138,17 +145,20 @@ export async function dispatchMouseEvent(
       x,
       y,
       button,
+      buttons: msg.buttons ?? buttonToMask(button),
       modifiers,
     })
     return
   }
 
   if (msg.action === 'down') {
+    const effectiveButton = button === 'none' ? 'left' : button
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,
       y,
-      button: button === 'none' ? 'left' : button,
+      button: effectiveButton,
+      buttons: msg.buttons ?? buttonToMask(effectiveButton),
       clickCount: msg.clickCount ?? 1,
       modifiers,
     })
@@ -161,6 +171,7 @@ export async function dispatchMouseEvent(
       x,
       y,
       button: button === 'none' ? 'left' : button,
+      buttons: msg.buttons ?? 0,
       clickCount: msg.clickCount ?? 1,
       modifiers,
     })

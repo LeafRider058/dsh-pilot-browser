@@ -55,7 +55,7 @@ dsh plugin --profile web add "link:$(pwd)"
 
 ---
 
-## AI 浏览器工具列表（16 个）
+## AI 浏览器工具列表（17 个）
 
 | 工具名 | 能力说明 |
 |---|---|
@@ -68,6 +68,7 @@ dsh plugin --profile web add "link:$(pwd)"
 | `pilot_browser_scroll` | 滚动页面或指定 `[ref]` 局部容器并返回当前滚动位置 |
 | `pilot_browser_press` | 发送键盘按键或组合快捷键（如 `Enter`、`Escape`、`Control+a`） |
 | `pilot_browser_interact` | 高级交互：`select_option`、`drag`、`upload`、`download_list`、`download_url` |
+| `pilot_browser_draw_curve` | 在画布/白板上绘制平滑曲线或多笔草图（`catmull_rom` / `quadratic` / `cubic` / `polyline`） |
 | `pilot_browser_batch` | 单轮最多 12 步顺序动作链，遇弹窗/接管/验证码自动安全停手 |
 | `pilot_browser_screenshot` | 视口/整页/元素裁剪截图，支持 `annotate: true` 叠加 `[eN]` 编号标注框 |
 | `pilot_browser_diagnostics` | 检查控制台日志/未捕获异常与失败/4xx/5xx/fetch/XHR 网络请求 |

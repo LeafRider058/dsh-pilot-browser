@@ -53,6 +53,62 @@ const CAPTCHA_HTML = `<!doctype html>
 </body>
 </html>`
 
+const DIALOG_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Dialog Click Test</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#111827;color:#f9fafb;">
+  <button id="alert-btn" style="width:160px;height:44px;" onclick="alert('hello from click')">Trigger Alert</button>
+</body>
+</html>`
+
+const CANVAS_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Canvas Curve Test</title></head>
+<body style="margin:0;padding:24px;background:#ffffff;">
+  <canvas id="pad" width="400" height="300" role="img" aria-label="Drawing Pad" style="border:1px solid #333;display:block;"></canvas>
+  <script>
+    const canvas = document.getElementById('pad');
+    const ctx = canvas.getContext('2d');
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#e11d48';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    window.__drawStats = { downs: 0, movesWithBtn: 0, ups: 0 };
+    let drawing = false;
+    const pos = (e) => {
+      const r = canvas.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    };
+    canvas.addEventListener('pointerdown', (e) => {
+      drawing = true;
+      window.__drawStats.downs += 1;
+      const p = pos(e);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!drawing) return;
+      if (e.buttons === 1) window.__drawStats.movesWithBtn += 1;
+      const p = pos(e);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    });
+    window.addEventListener('pointerup', () => {
+      if (drawing) {
+        drawing = false;
+        window.__drawStats.ups += 1;
+      }
+    });
+    window.__countPaintedPixels = () => {
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let count = 0;
+      for (let i = 3; i < data.length; i += 4) if (data[i] > 0) count += 1;
+      return count;
+    };
+  </script>
+</body>
+</html>`
+
 const V3_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>V3 Features Lab</title></head>
@@ -104,6 +160,16 @@ const server = createServer((req, res) => {
   if (url.pathname === '/captcha') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     res.end(CAPTCHA_HTML)
+    return
+  }
+  if (url.pathname === '/dialog-click') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(DIALOG_HTML)
+    return
+  }
+  if (url.pathname === '/canvas') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(CANVAS_HTML)
     return
   }
   if (url.pathname === '/v3') {
@@ -322,13 +388,14 @@ try {
   const clickDef = tools.get('pilot_browser_click')
   await openDef.execute({ url: `${origin}/search` }, dsh030Exec)
   await new Promise((r) => setTimeout(r, 120))
-  assert.equal(revealEvents.length, 1, 'expected reveal_tab on first open in conversation')
-  assert.equal(revealEvents[0].sessionId, 'dsh-030-session')
+  const dsh030Reveals = revealEvents.filter((e) => e.sessionId === 'dsh-030-session')
+  assert.equal(dsh030Reveals.length, 1, 'expected reveal_tab on first open in conversation')
+  assert.equal(dsh030Reveals[0].sessionId, 'dsh-030-session')
 
-  // Second open in same conversation must NOT re-emit reveal_tab
+  // Second open in same conversation turn must NOT re-emit reveal_tab
   await openDef.execute({ url: `${origin}/detail` }, dsh030Exec)
   await new Promise((r) => setTimeout(r, 80))
-  assert.equal(revealEvents.length, 1, 'expected reveal_tab only once per conversation')
+  assert.equal(revealEvents.filter((e) => e.sessionId === 'dsh-030-session').length, 1, 'expected reveal_tab only once per turn')
 
   // Late sidebar attach with a UI-generated tabId + followActive adopts AI tab and syncs live
   const lateWs = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`)
@@ -449,11 +516,61 @@ try {
     /未找到引用元素/,
   )
 
+  // 16. Clicking a button that triggers window.alert MUST return quickly instead of hanging
+  const dlgExec = { signal: new AbortController().signal, agent: { id: 'dlg-session', session: {} } }
+  await openDef.execute({ url: `${origin}/dialog-click` }, dlgExec)
+  const dlgSnap = await tools.get('pilot_browser_snapshot').execute({}, dlgExec)
+  const alertBtnMatch = /\[(e\d+)\].*Trigger Alert/.exec(dlgSnap.formattedText)
+  assert.ok(alertBtnMatch, 'expected Trigger Alert button ref')
+  const tDlg0 = Date.now()
+  const dlgClickRes = await clickDef.execute({ ref: alertBtnMatch[1] }, dlgExec)
+  const dlgElapsed = Date.now() - tDlg0
+  assert.ok(dlgElapsed < 3500, `alert click must not hang (took ${dlgElapsed}ms)`)
+  assert.match(dlgClickRes.observed || '', /dialog\(alert/i, `expected dialog in observed, got: ${dlgClickRes.observed}`)
+
+  // 17. pilot_browser_draw_curve paints a smooth curve on <canvas> with buttons=1
+  const canvasExec = { signal: new AbortController().signal, agent: { id: 'canvas-session', session: {} } }
+  await openDef.execute({ url: `${origin}/canvas` }, canvasExec)
+  const drawRes = await tools.get('pilot_browser_draw_curve').execute({
+    strokes: [
+      {
+        mode: 'catmull_rom',
+        points: [
+          { x: 40, y: 180 },
+          { x: 140, y: 60 },
+          { x: 260, y: 240 },
+          { x: 360, y: 120 },
+        ],
+      },
+      {
+        mode: 'cubic',
+        points: [
+          { x: 60, y: 220 },
+          { x: 150, y: 100 },
+          { x: 250, y: 280 },
+          { x: 340, y: 180 },
+        ],
+      },
+    ],
+    stepDelayMs: 4,
+  }, canvasExec)
+  assert.equal(drawRes.drew, true)
+  assert.equal(drawRes.strokeCount, 2)
+  assert.ok(drawRes.totalPoints >= 40)
+  const statsJson = await tools.get('pilot_browser_eval').execute({ expression: 'window.__drawStats' }, canvasExec)
+  const stats = JSON.parse(statsJson.resultJson)
+  assert.equal(stats.downs, 2, 'expected 2 pointerdown events')
+  assert.equal(stats.ups, 2, 'expected 2 pointerup events')
+  assert.ok(stats.movesWithBtn >= 20, `expected >=20 pointermove with buttons=1, got ${stats.movesWithBtn}`)
+  const pxJson = await tools.get('pilot_browser_eval').execute({ expression: 'window.__countPaintedPixels()' }, canvasExec)
+  const painted = JSON.parse(pxJson.resultJson)
+  assert.ok(painted > 500, `expected >500 painted canvas pixels, got ${painted}`)
+
   lateWs.close()
   revealWs.close()
   ws.close()
   console.log(
-    `[smoke-ai] ALL 16 TOOLS PASSED: cursorEvents=${cursorEvents.length}, hudEvents=${hudPhases.length}, frames=${frameCount}`,
+    `[smoke-ai] ALL ${PILOT_TOOL_NAMES.length} TOOLS PASSED: cursorEvents=${cursorEvents.length}, hudEvents=${hudPhases.length}, frames=${frameCount}, paintedPx=${painted}`,
   )
 } finally {
   for (const cleanup of cleanups.reverse()) {

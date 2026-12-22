@@ -118,7 +118,7 @@ export function apply(ctx: HostContextLike): void {
   const sessionSubscribers = new Map<string, Set<WebSocket>>()
   const sessionViewers = new Map<string, Set<WebSocket>>()
   const revealSubscribers = new Set<WebSocket>()
-  const pendingReveals = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url?: string }>()
+  const pendingReveals = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url?: string; readonly revealSeq?: number }>()
   const followActiveBySession = new Map<string, Set<{ readonly ws: WebSocket; readonly rebind: (tab: ManagedTab) => void }>>()
   const activeTabViewers = new Map<string, Set<WebSocket>>()
   const viewerVisibility = new WeakMap<WebSocket, boolean>()
@@ -165,14 +165,20 @@ export function apply(ctx: HostContextLike): void {
     }
   })
 
-  manager.onRevealTab = (sessionId, tabId, url) => {
-    pendingReveals.set(sessionId, { sessionId, tabId, url })
+  manager.onRevealTab = (sessionId, tabId, url, revealSeq) => {
+    pendingReveals.set(sessionId, { sessionId, tabId, url, revealSeq })
     const targets = new Set<WebSocket>(revealSubscribers)
     const subs = sessionSubscribers.get(sessionId)
     if (subs) {
       for (const sock of subs) targets.add(sock)
     }
-    const payload: HostMessage = { type: 'reveal_tab', sessionId, tabId, ...(url ? { url } : {}) }
+    const payload: HostMessage = {
+      type: 'reveal_tab',
+      sessionId,
+      tabId,
+      ...(url ? { url } : {}),
+      ...(typeof revealSeq === 'number' ? { revealSeq } : {}),
+    }
     for (const sock of targets) {
       sendJson(sock, payload)
     }
@@ -369,14 +375,13 @@ export function apply(ctx: HostContextLike): void {
                 pendingReveals.delete(sid)
                 continue
               }
-              if (!manager.hasTabListeners(pendingTab)) {
-                sendJson(ws, {
-                  type: 'reveal_tab',
-                  sessionId: pending.sessionId,
-                  tabId: pending.tabId,
-                  ...(pending.url ? { url: pending.url } : {}),
-                })
-              }
+              sendJson(ws, {
+                type: 'reveal_tab',
+                sessionId: pending.sessionId,
+                tabId: pending.tabId,
+                ...(pending.url ? { url: pending.url } : {}),
+                ...(typeof pending.revealSeq === 'number' ? { revealSeq: pending.revealSeq } : {}),
+              })
             }
             return
           }

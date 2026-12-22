@@ -19,7 +19,7 @@ import {
   type TabNavState,
   type TabSummary,
 } from '../shared/protocol.ts'
-import { abortReasonOf, raceWithSignal, throwIfAborted } from './abort-utils.ts'
+import { abortReasonOf, raceWithSignal, raceWithTimeoutAndSignal, throwIfAborted } from './abort-utils.ts'
 import type { BookmarksHistoryStore } from './bookmarks-history-store.ts'
 import { detectLocalBrowser } from './browser-detect.ts'
 import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
@@ -72,6 +72,7 @@ export interface ManagedTab {
   readonly downloads: DownloadRecord[]
   readonly refMap: Map<string, SnapshotRefTarget>
   readonly resumeWaiters: Set<() => void>
+  readonly dialogWaiters: Set<() => void>
   readonly actionLog: ActionLogEntry[]
   readonly listeners: Set<TabEventListener>
   snapshotRev: number
@@ -181,7 +182,9 @@ export class BrowserSessionManager {
   private readonly activeTabBySession = new Map<string, string>()
   private readonly lastKnownUrlByTab = new Map<string, string>()
   private readonly sleepingTabs = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url: string }>()
-  private readonly revealedSessions = new Set<string>()
+  private readonly turnEpochBySession = new Map<string, number>()
+  private readonly revealedEpochBySession = new Map<string, number>()
+  private revealSeq = 0
   private readonly settingsStore?: SettingsStore
   private readonly bookmarksHistory?: BookmarksHistoryStore
   private readonly profileRootDir: string
@@ -191,7 +194,7 @@ export class BrowserSessionManager {
   private dialogSeq = 0
   private popupSeq = 0
   private disposed = false
-  onRevealTab?: (sessionId: string, tabId: string, url?: string) => void
+  onRevealTab?: (sessionId: string, tabId: string, url?: string, revealSeq?: number) => void
   onActiveTabChanged?: (sessionId: string, tab: ManagedTab) => void
   onTabsChanged?: (sessionId: string, tabs: readonly TabSummary[], activeTabId: string | null) => void
 
@@ -748,6 +751,7 @@ export class BrowserSessionManager {
       downloads: [],
       refMap: new Map(),
       resumeWaiters: new Set(),
+      dialogWaiters: new Set(),
       actionLog: [],
       listeners: new Set(),
       snapshotRev: 0,
@@ -937,12 +941,21 @@ export class BrowserSessionManager {
         },
       }
       this.emitDialogState(managed, info)
+      for (const wake of [...managed.dialogWaiters]) {
+        wake()
+      }
+      managed.dialogWaiters.clear()
       this.emitCursor(managed, { action: 'hide', x: managed.cursorPos.x, y: managed.cursorPos.y })
       this.setHud(managed, 'waiting_human', '页面弹出对话框，请您确认处理', 'human', info.message.slice(0, 60))
       this.recordAction(managed, 'dialog', `原生弹窗 (${kind})`, info.message.slice(0, 60))
     })
 
     page.on('close', () => {
+      managed.dialogWaiters.clear()
+      for (const wake of [...managed.resumeWaiters]) {
+        wake()
+      }
+      managed.resumeWaiters.clear()
       if (managed.pendingDialog) {
         const entry = managed.pendingDialog
         managed.pendingDialog = null
@@ -1201,19 +1214,35 @@ export class BrowserSessionManager {
     return out
   }
 
-  notifyRevealTab(sessionId: string, tabId: string, url?: string): void {
-    this.onRevealTab?.(sessionId, tabId, url)
+  notifyRevealTab(sessionId: string, tabId: string, url?: string, revealSeq?: number): void {
+    this.onRevealTab?.(sessionId, tabId, url, revealSeq)
+  }
+
+  beginTurnReveal(sessionId: string, opts?: { readonly clearStalePause?: boolean }): number {
+    const next = (this.turnEpochBySession.get(sessionId) ?? 0) + 1
+    this.turnEpochBySession.set(sessionId, next)
+    if (opts?.clearStalePause !== false) {
+      for (const tab of this.getSessionTabs(sessionId)) {
+        if (tab.pausedByUser) {
+          this.setPausedByUser(tab, false)
+        }
+      }
+    }
+    return next
   }
 
   hasRevealedSession(sessionId: string): boolean {
-    return this.revealedSessions.has(sessionId)
+    const epoch = this.turnEpochBySession.get(sessionId) ?? 0
+    return this.revealedEpochBySession.get(sessionId) === epoch
   }
 
   revealTabOnce(sessionId: string, tabId: string, url?: string): boolean {
     if (!this.getSettings().autoRevealSidebar) return false
-    if (this.revealedSessions.has(sessionId)) return false
-    this.revealedSessions.add(sessionId)
-    this.notifyRevealTab(sessionId, tabId, url)
+    const epoch = this.turnEpochBySession.get(sessionId) ?? 0
+    if (this.revealedEpochBySession.get(sessionId) === epoch) return false
+    this.revealedEpochBySession.set(sessionId, epoch)
+    this.revealSeq += 1
+    this.notifyRevealTab(sessionId, tabId, url, this.revealSeq)
     return true
   }
 
@@ -1374,7 +1403,9 @@ export class BrowserSessionManager {
         tab.page.off('framenavigated', onMainFrameNav)
       }
 
-      await raceWithSignal(tab.screencast.captureSnapshotFrame(), signal)
+      await raceWithTimeoutAndSignal(tab.screencast.captureSnapshotFrame(), 2000, 'navigate:snapshot', signal).catch((e) => {
+        if (signal?.aborted) throw e
+      })
       const finalUrl = tab.page.url() === 'about:blank' ? targetUrl : tab.page.url()
       const nextOrigin = (() => {
         try {
@@ -1568,6 +1599,11 @@ export class BrowserSessionManager {
     this.sleepingTabs.delete(key)
     const tab = this.tabs.get(key)
     if (!tab) return
+    tab.dialogWaiters.clear()
+    for (const wake of [...tab.resumeWaiters]) {
+      wake()
+    }
+    tab.resumeWaiters.clear()
     if (tab.pendingDialog) {
       const entry = tab.pendingDialog
       tab.pendingDialog = null
@@ -1593,7 +1629,8 @@ export class BrowserSessionManager {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    this.revealedSessions.delete(sessionId)
+    this.turnEpochBySession.delete(sessionId)
+    this.revealedEpochBySession.delete(sessionId)
     this.activeTabBySession.delete(sessionId)
     for (const tab of [...this.tabs.values()]) {
       if (tab.sessionId === sessionId) {

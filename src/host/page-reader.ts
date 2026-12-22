@@ -1,6 +1,6 @@
 /** Token-saving main-content Markdown reader with local BM25 ranking for EN + CJK queries. */
 
-import { raceWithSignal } from './abort-utils.ts'
+import { raceWithTimeoutAndSignal } from './abort-utils.ts'
 import type { ManagedTab } from './browser-session-manager.ts'
 
 export interface ReadableBlock {
@@ -187,7 +187,7 @@ export async function readPageAsMarkdown(
   opts?: { readonly query?: string; readonly maxChars?: number; readonly signal?: AbortSignal },
 ): Promise<PageReadResult> {
   const maxChars = Math.max(400, Math.min(16_000, Math.round(opts?.maxChars ?? 4500)))
-  const raw = await raceWithSignal(
+  const raw = await raceWithTimeoutAndSignal(
     tab.page.evaluate(() => {
       const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'canvas', 'iframe', 'nav', 'footer', 'aside'])
       const clean = (s: string): string => s.replace(/\s+/g, ' ').trim()
@@ -290,6 +290,8 @@ export async function readPageAsMarkdown(
         blocks,
       }
     }),
+    8_000,
+    'readPageAsMarkdown',
     opts?.signal,
   )
 

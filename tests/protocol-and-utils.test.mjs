@@ -18,7 +18,7 @@ import { rankParagraphsByQuery } from '../src/host/page-reader.ts'
 import { loadPilotBrowserSkill, parseSkillFile } from '../src/host/skill-loader.ts'
 import { formatPickedElementForChat, formatScreenshotForChat } from '../src/client/composer-bridge.ts'
 import { filterTabsByQuery } from '../src/client/tab-filter.ts'
-import { dispatchKeyEvent } from '../src/host/input-bridge.ts'
+import { dispatchKeyEvent, dispatchMouseEvent } from '../src/host/input-bridge.ts'
 import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
@@ -27,7 +27,8 @@ import { buildChromiumLaunchArgs } from '../src/host/browser-session-manager.ts'
 import { BookmarksHistoryStore } from '../src/host/bookmarks-history-store.ts'
 import { classifyInterstitialSignals } from '../src/host/interstitial-detect.ts'
 import { SettingsStore } from '../src/host/settings-store.ts'
-import { abortReasonOf, raceWithSignal } from '../src/host/abort-utils.ts'
+import { abortReasonOf, raceWithDialogOrTimeout, raceWithSignal, raceWithTimeoutAndSignal } from '../src/host/abort-utils.ts'
+import { sampleCurvePoints, transformStrokePoints } from '../src/host/curve-math.ts'
 import { resolveHttpUrl, resolveWsUrl } from '../src/client/transport-url.ts'
 import { apply as applyHost } from '../lib/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -175,7 +176,7 @@ test('built lib/client.js loads via __ModuleLoader__ and registers DSH sidebar s
   assert.equal(registeredTabs.length, 0)
 })
 
-test('host apply registers all 16 pilot_browser_* tools and disposes cleanly', async () => {
+test('host apply registers all 17 pilot_browser_* tools and disposes cleanly', async () => {
   const registeredTools = new Map()
   const cleanups = []
 
@@ -204,7 +205,7 @@ test('host apply registers all 16 pilot_browser_* tools and disposes cleanly', a
   }
 
   applyHost(mockHostCtx)
-  assert.equal(registeredTools.size, 16)
+  assert.equal(registeredTools.size, 17)
   for (const toolName of PILOT_TOOL_NAMES) {
     const def = registeredTools.get(toolName)
     assert.ok(def, `missing tool ${toolName}`)
@@ -219,7 +220,7 @@ test('host apply registers all 16 pilot_browser_* tools and disposes cleanly', a
   assert.equal(registeredTools.size, 0)
 })
 
-test('registerPilotBrowserTools progressive mode registers 2 entry tools and unlocks all 16 on activate', async () => {
+test('registerPilotBrowserTools progressive mode registers 2 entry tools and unlocks all 17 on activate', async () => {
   const registry = new Map()
   const dispose = registerPilotBrowserTools(
     {
@@ -237,8 +238,8 @@ test('registerPilotBrowserTools progressive mode registers 2 entry tools and unl
   assert.ok(registry.has('pilot_browser_open'))
 
   const res = await registry.get('pilot_browser_activate').execute({}, {})
-  assert.equal(res.unlocked, 16)
-  assert.equal(registry.size, 17)
+  assert.equal(res.unlocked, 17)
+  assert.equal(registry.size, 18)
   dispose()
   assert.equal(registry.size, 0)
 })
@@ -870,7 +871,7 @@ test('resolveSessionId supports DSH 0.3.0 agent.id as well as agent.sessionId an
   assert.equal(resolveSessionId(undefined), 'default')
 })
 
-test('client auto-reveal subscribes via subscribe_reveal and opens sidebar once per session', () => {
+test('client auto-reveal subscribes via subscribe_reveal, deduplicates same revealSeq, and re-reveals/expands on new turn', () => {
   const clientCode = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
   let loadedModule = null
   const mockWindow = {
@@ -926,7 +927,11 @@ test('client auto-reveal subscribes via subscribe_reveal and opens sidebar once 
 
   let mountedSid = 'sess-A'
   let mountedListener = null
+  let expanded = true
+  let openTabsList = []
   const openedCalls = []
+  const focusedCalls = []
+  let toggleExpandedCount = 0
   const disposers = []
 
   const mockCtx = {
@@ -939,8 +944,17 @@ test('client auto-reveal subscribes via subscribe_reveal and opens sidebar once 
           return () => { mountedListener = null }
         },
       },
-      openTabs: { getSnapshot: () => [] },
-      openTab: (kind, opts) => { openedCalls.push({ kind, opts }) },
+      openTabs: { getSnapshot: () => openTabsList },
+      openTab: (kind, opts) => {
+        openedCalls.push({ kind, opts })
+        openTabsList = [{ sessionId: mountedSid, tabId: `tab-${openedCalls.length}`, kind }]
+      },
+      focus: (tabId) => { focusedCalls.push(tabId) },
+      isExpanded: () => expanded,
+      toggleExpanded: () => {
+        toggleExpandedCount += 1
+        expanded = !expanded
+      },
     },
     slots: { inject: (_n, f) => f(), register: () => () => {} },
     effect: (fn) => {
@@ -956,22 +970,36 @@ test('client auto-reveal subscribes via subscribe_reveal and opens sidebar once 
   ws.onopen()
   assert.deepEqual(ws.sent, [{ type: 'subscribe_reveal' }])
 
-  // First reveal for sess-A opens sidebar once
-  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-main', url: 'https://example.com' }) })
-  // Second reveal for sess-A is ignored (once per conversation)
-  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-2', url: 'https://example.org' }) })
+  // Turn 1 (revealSeq=1): opens sidebar once
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-main', url: 'https://example.com', revealSeq: 1 }) })
+  // Duplicate revealSeq=1 is ignored
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-2', url: 'https://example.org', revealSeq: 1 }) })
   assert.equal(openedCalls.length, 1)
   assert.equal(openedCalls[0].kind, 'pilot-browser')
   assert.equal(openedCalls[0].opts.revealIfOpened, true)
   assert.equal(openedCalls[0].opts.params.tabId, 'pilot-main')
 
-  // Reveal for sess-B while sess-A is mounted gets queued, then fires when user switches to sess-B
-  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-B', tabId: 'pilot-main', url: 'https://bupt.edu.cn' }) })
+  // Turn 2 (revealSeq=2) with tab already open and sidebar collapsed -> focus + toggleExpanded
+  expanded = false
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-main', url: 'https://example.com', revealSeq: 2 }) })
   assert.equal(openedCalls.length, 1)
+  assert.deepEqual(focusedCalls, ['tab-1'])
+  assert.equal(toggleExpandedCount, 1)
+  assert.equal(expanded, true)
+
+  // Turn 3 (revealSeq=3) after user closed the tab -> calls openTab again
+  openTabsList = []
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-A', tabId: 'pilot-main', url: 'https://example.net', revealSeq: 3 }) })
+  assert.equal(openedCalls.length, 2)
+  assert.equal(openedCalls[1].opts.params.url, 'https://example.net')
+
+  // Reveal for sess-B while sess-A is mounted gets queued, then fires when user switches to sess-B
+  ws.onmessage({ data: JSON.stringify({ type: 'reveal_tab', sessionId: 'sess-B', tabId: 'pilot-main', url: 'https://bupt.edu.cn', revealSeq: 4 }) })
+  assert.equal(openedCalls.length, 2)
   mountedSid = 'sess-B'
   mountedListener?.()
-  assert.equal(openedCalls.length, 2)
-  assert.equal(openedCalls[1].opts.params.url, 'https://bupt.edu.cn')
+  assert.equal(openedCalls.length, 3)
+  assert.equal(openedCalls[2].opts.params.url, 'https://bupt.edu.cn')
 
   for (const d of disposers) d()
 })
@@ -1059,4 +1087,167 @@ test('ScreencastController defers latest backpressured frame and restarts when s
   assert.equal(startCalls.length, 2)
 
   await sc.dispose()
+})
+
+test('AgentStatusTracker resets turn reveal per user message, ignores same-turn interjections and subagents', () => {
+  const beginCalls = []
+  const fakeManager = {
+    getSessionTabs: () => [],
+    setHud: () => {},
+    emitCursor: () => {},
+    closeSession: async () => {},
+    beginTurnReveal: (sid) => {
+      beginCalls.push(sid)
+      return beginCalls.length
+    },
+  }
+  const listeners = new Map()
+  const tracker = new AgentStatusTracker(fakeManager)
+  const dispose = tracker.attach({
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
+    },
+  })
+
+  const root = { id: 'root-1', session: { id: 'root-1' } }
+  const child = { id: 'child-1', parentSessionId: 'root-1', session: { id: 'child-1' } }
+
+  // Turn 1: idle -> running + inbox claim turn 1 => 1 bump
+  listeners.get('agent/status')({ agent: root, status: 'running' })
+  listeners.get('agent/inbox/claimed')({ agent: root, turn: 1 })
+  assert.equal(beginCalls.length, 1)
+
+  // Interjection (steer) in turn 1 => NO bump
+  listeners.get('agent/inbox/claimed')({ agent: root, turn: 1 })
+  assert.equal(beginCalls.length, 1)
+
+  // Subagent activity => NO bump
+  listeners.get('agent/status')({ agent: child, status: 'running' })
+  listeners.get('agent/inbox/claimed')({ agent: child, turn: 1 })
+  assert.equal(beginCalls.length, 1)
+
+  // Turn 2 after idle => 2nd bump
+  listeners.get('agent/status')({ agent: root, status: 'idle' })
+  listeners.get('agent/status')({ agent: root, status: 'running' })
+  listeners.get('agent/inbox/claimed')({ agent: root, turn: 2 })
+  assert.equal(beginCalls.length, 2)
+
+  // Queued followup rolling straight into turn 3 without idle => 3rd bump
+  listeners.get('agent/inbox/claimed')({ agent: root, turn: 3 })
+  assert.equal(beginCalls.length, 3)
+
+  dispose()
+})
+
+test('raceWithTimeoutAndSignal and raceWithDialogOrTimeout handle timeout, abort, and dialog wakeup', async () => {
+  await assert.rejects(
+    raceWithTimeoutAndSignal(new Promise(() => {}), 25, 'test-op'),
+    (err) => err?.name === 'TimeoutError' && /test-op/.test(err.message),
+  )
+
+  const ac = new AbortController()
+  const cause = { kind: 'user' }
+  const abortP = raceWithTimeoutAndSignal(new Promise(() => {}), 5000, 'abort-op', ac.signal)
+  setTimeout(() => ac.abort(cause), 15)
+  await assert.rejects(abortP, (err) => err === cause)
+
+  const source = { pendingDialog: null, dialogWaiters: new Set() }
+  const dlgP = raceWithDialogOrTimeout(new Promise(() => {}), source, 5000, 'dlg-op')
+  setTimeout(() => {
+    source.pendingDialog = { info: { type: 'alert' } }
+    for (const wake of [...source.dialogWaiters]) wake()
+    source.dialogWaiters.clear()
+  }, 15)
+  const res = await dlgP
+  assert.deepEqual(res, { status: 'dialog' })
+  assert.equal(source.dialogWaiters.size, 0)
+})
+
+test('ScreencastController.captureSnapshotFrame recovers from hung Page.captureScreenshot', async () => {
+  const fakeCdp = {
+    on() {},
+    off() {},
+    async send(method) {
+      if (method === 'Page.captureScreenshot') {
+        return new Promise(() => {}) // never resolves
+      }
+      return {}
+    },
+  }
+  const sc = new ScreencastController({
+    cdp: fakeCdp,
+    getViewport: () => ({ width: 800, height: 600 }),
+    onFrame: () => {},
+  })
+  const t0 = Date.now()
+  await sc.captureSnapshotFrame()
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed >= 1900 && elapsed < 4000, `expected ~2s timeout, got ${elapsed}ms`)
+  await sc.dispose()
+})
+
+test('curve-math transforms coordinate spaces and samples catmull_rom/cubic/quadratic/polyline smoothly', () => {
+  const bbox = { x: 100, y: 200, width: 400, height: 300 }
+  const norm = transformStrokePoints(
+    [{ x: 0, y: 0 }, { x: 0.5, y: 1 }, { x: 1, y: 0 }],
+    'element_normalized',
+    bbox,
+  )
+  assert.deepEqual(norm, [
+    { x: 100, y: 200 },
+    { x: 300, y: 500 },
+    { x: 500, y: 200 },
+  ])
+
+  const local = transformStrokePoints([{ x: 10, y: 20 }, { x: 30, y: 40 }], 'element', bbox)
+  assert.deepEqual(local, [{ x: 110, y: 220 }, { x: 130, y: 240 }])
+
+  const cr = sampleCurvePoints(
+    [{ x: 20, y: 100 }, { x: 120, y: 40 }, { x: 220, y: 160 }, { x: 320, y: 80 }],
+    'catmull_rom',
+    { steps: 40, viewport: { width: 800, height: 600 } },
+  )
+  assert.ok(cr.length >= 20)
+  assert.deepEqual(cr[0], { x: 20, y: 100 })
+  assert.deepEqual(cr[cr.length - 1], { x: 320, y: 80 })
+
+  const closed = sampleCurvePoints(
+    [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }],
+    'catmull_rom',
+    { closed: true, steps: 32 },
+  )
+  assert.deepEqual(closed[0], closed[closed.length - 1])
+
+  const quad = sampleCurvePoints([{ x: 0, y: 0 }, { x: 50, y: 100 }, { x: 100, y: 0 }], 'quadratic', { steps: 20 })
+  assert.deepEqual(quad[0], { x: 0, y: 0 })
+  assert.deepEqual(quad[quad.length - 1], { x: 100, y: 0 })
+
+  const cubic = sampleCurvePoints(
+    [{ x: 0, y: 0 }, { x: 30, y: 120 }, { x: 70, y: -40 }, { x: 100, y: 0 }],
+    'cubic',
+    { steps: 24 },
+  )
+  assert.deepEqual(cubic[0], { x: 0, y: 0 })
+  assert.deepEqual(cubic[cubic.length - 1], { x: 100, y: 0 })
+
+  const poly = sampleCurvePoints([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }], 'polyline', { steps: 20 })
+  assert.deepEqual(poly[0], { x: 0, y: 0 })
+  assert.deepEqual(poly[poly.length - 1], { x: 100, y: 100 })
+})
+
+test('dispatchMouseEvent emits buttons bitmask for drag/curve compatibility', async () => {
+  const calls = []
+  const fakeCdp = {
+    async send(method, params) {
+      calls.push({ method, params })
+      return {}
+    },
+  }
+  await dispatchMouseEvent(fakeCdp, { type: 'mouse', action: 'down', x: 10, y: 20, button: 'left' }, { width: 800, height: 600 })
+  await dispatchMouseEvent(fakeCdp, { type: 'mouse', action: 'move', x: 50, y: 60, button: 'left' }, { width: 800, height: 600 })
+  await dispatchMouseEvent(fakeCdp, { type: 'mouse', action: 'up', x: 50, y: 60, button: 'left' }, { width: 800, height: 600 })
+  assert.equal(calls[0].params.buttons, 1)
+  assert.equal(calls[1].params.buttons, 1)
+  assert.equal(calls[2].params.buttons, 0)
 })

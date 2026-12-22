@@ -25,6 +25,8 @@ export interface ClientContextLike {
       },
     ): void
     focus?(tabId: string): void
+    isExpanded?(): boolean
+    toggleExpanded?(): void
     openTabs?: {
       getSnapshot(): readonly { readonly sessionId: string; readonly tabId: string; readonly kind: string }[]
     }
@@ -115,11 +117,12 @@ export function apply(ctx: ClientContextLike): void {
       let closed = false
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null
       let backoffMs = 1000
-      const autoOpenedSessions = new Set<string>()
+      const lastRevealedSeqBySession = new Map<string, number>()
       const pendingReveals = new Map<string, Extract<HostMessage, { type: 'reveal_tab' }>>()
 
       const tryReveal = (msg: Extract<HostMessage, { type: 'reveal_tab' }>): void => {
-        if (closed || autoOpenedSessions.has(msg.sessionId)) return
+        const seq = typeof msg.revealSeq === 'number' ? msg.revealSeq : 0
+        if (closed || lastRevealedSeqBySession.get(msg.sessionId) === seq) return
         const mounted = ctx.sidebarRight?.mounted?.getSnapshot?.()
         if (
           typeof mounted === 'string' &&
@@ -131,14 +134,17 @@ export function apply(ctx: ClientContextLike): void {
           return
         }
 
-        autoOpenedSessions.add(msg.sessionId)
+        lastRevealedSeqBySession.set(msg.sessionId, seq)
         pendingReveals.delete(msg.sessionId)
 
         const existing = ctx.sidebarRight?.openTabs?.getSnapshot?.().find(
           (t) => t.sessionId === msg.sessionId && t.kind === TAB_KIND,
         )
-        if (existing && typeof ctx.sidebarRight?.focus === 'function') {
-          ctx.sidebarRight.focus(existing.tabId)
+        if (existing) {
+          ctx.sidebarRight?.focus?.(existing.tabId)
+          if (typeof ctx.sidebarRight?.isExpanded === 'function' && !ctx.sidebarRight.isExpanded()) {
+            ctx.sidebarRight.toggleExpanded?.()
+          }
           return
         }
 

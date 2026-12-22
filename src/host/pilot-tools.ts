@@ -1,8 +1,15 @@
-/** 11 model-facing pilot_browser_* tools registered on DSH ctx.tools. */
+/** 17 model-facing pilot_browser_* tools registered on DSH ctx.tools. */
 
-import { raceWithSignal } from './abort-utils.ts'
+import { raceWithSignal, raceWithTimeoutAndSignal } from './abort-utils.ts'
 import type { AgentStatusTracker } from './agent-status-tracker.ts'
 import type { BrowserSessionManager, ManagedTab } from './browser-session-manager.ts'
+import {
+  sampleCurvePoints,
+  transformStrokePoints,
+  type CoordSpace,
+  type CurveMode,
+  type Point2D,
+} from './curve-math.ts'
 import {
   capturePageSnapshot,
   capturePreActionState,
@@ -14,13 +21,14 @@ import {
 import { captureTabScreenshot } from './element-inspector.ts'
 import { detectInterstitialOnPage, type InterstitialDetection } from './interstitial-detect.ts'
 import { readPageAsMarkdown } from './page-reader.ts'
-import { aiClick, aiDrag, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
+import { aiClick, aiDrag, aiDrawCurve, aiHover, aiPress, aiScroll, aiType, sleepWithSignal } from './virtual-cursor.ts'
 
 async function maybePauseForCaptcha(
   manager: BrowserSessionManager,
   tab: ManagedTab,
   signal?: AbortSignal,
 ): Promise<{ readonly kind: string; readonly reason: string } | undefined> {
+  if (tab.page.isClosed() || tab.pendingDialog) return undefined
   const captcha: InterstitialDetection = await detectInterstitialOnPage(tab.page, signal)
   if (!captcha.detected || !captcha.kind || !captcha.reason) return undefined
   manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
@@ -71,6 +79,7 @@ export const PILOT_TOOL_NAMES = [
   'pilot_browser_scroll',
   'pilot_browser_press',
   'pilot_browser_interact',
+  'pilot_browser_draw_curve',
   'pilot_browser_batch',
   'pilot_browser_screenshot',
   'pilot_browser_diagnostics',
@@ -103,19 +112,23 @@ async function selectOptionOnTarget(
   }`
 
   if (target.backendNodeId) {
-    const resolved = await raceWithSignal(
+    const resolved = await raceWithTimeoutAndSignal(
       tab.cdp.send('DOM.resolveNode', { backendNodeId: target.backendNodeId }) as Promise<{ object?: { objectId?: string } }>,
+      5_000,
+      'selectOption:resolveNode',
       signal,
     )
     const objectId = resolved?.object?.objectId
     if (objectId) {
-      const res = await raceWithSignal(
+      const res = await raceWithTimeoutAndSignal(
         tab.cdp.send('Runtime.callFunctionOn', {
           objectId,
           functionDeclaration: fnBody,
           arguments: [{ value: opts }],
           returnByValue: true,
         }) as Promise<{ result?: { value?: { selectedValue: string; selectedText: string } }; exceptionDetails?: { text?: string } }>,
+        5_000,
+        'selectOption:callFunctionOn',
         signal,
       )
       if (res?.exceptionDetails) {
@@ -126,7 +139,7 @@ async function selectOptionOnTarget(
   }
 
   if (target.selector) {
-    return raceWithSignal(
+    return raceWithTimeoutAndSignal(
       tab.page.evaluate(
         ({ sel, opt }) => {
           const findDeep = (root: Document | ShadowRoot): Element | null => {
@@ -155,6 +168,8 @@ async function selectOptionOnTarget(
         },
         { sel: target.selector, opt: opts },
       ),
+      5_000,
+      'selectOption:evaluate',
       signal,
     )
   }
@@ -358,6 +373,7 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       manager.setHud(tab, 'observing', '正在观察页面结构…', 'ai')
       manager.emitCursor(tab, {
         action: 'hover',
@@ -465,8 +481,9 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const target = await resolveTargetPoint(tab, a, exec.signal)
-      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
       await aiClick(manager, tab, {
         x: target.x,
         y: target.y,
@@ -476,7 +493,7 @@ export function createPilotBrowserTools(
         clickCount: a.clickCount,
         signal: exec.signal,
       })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
       manager.recordAction(tab, 'click', `点击${target.label ? `「${target.label}」` : ` (${target.x}, ${target.y})`}`)
       const captchaDetected = await maybePauseForCaptcha(manager, tab, exec.signal)
       return {
@@ -534,8 +551,9 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
-      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
       await aiType(manager, tab, {
         text: a.text,
         target,
@@ -543,7 +561,7 @@ export function createPilotBrowserTools(
         submit: a.submit,
         signal: exec.signal,
       })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
       manager.recordAction(tab, 'type', `输入文本${target?.label ? `「${target.label}」` : ''}`, a.text.slice(0, 32))
       return {
         typed: true,
@@ -587,6 +605,7 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const target = await resolveTargetPoint(tab, a, exec.signal)
       await aiHover(manager, tab, {
         x: target.x,
@@ -649,6 +668,7 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const target = a.ref ? await resolveTargetPoint(tab, { ref: a.ref }, exec.signal) : undefined
       const res = await aiScroll(manager, tab, {
         direction: a.direction ?? 'down',
@@ -695,9 +715,10 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
-      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
       await aiPress(manager, tab, { key: a.key, signal: exec.signal })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
       manager.recordAction(tab, 'press', `按键 ${a.key}`)
       return { pressed: a.key, ...(observed ? { observed } : {}) }
     },
@@ -755,17 +776,21 @@ export function createPilotBrowserTools(
         const id = a.tabId || `pilot-${Date.now().toString(36)}`
         const tab = await manager.ensureTab(sessionId, id, undefined, exec.signal)
         manager.setActiveTab(sessionId, id)
+        manager.revealTabOnce(sessionId, id, a.url || tab.navState.url || undefined)
         if (a.url) {
-          manager.revealTabOnce(sessionId, id, a.url)
           await manager.navigate(tab, a.url, exec.signal)
         }
       } else if (a.action === 'switch') {
         if (!a.tabId) throw new Error('switch 操作必须提供 tabId')
         const switched = manager.setActiveTab(sessionId, a.tabId)
         if (!switched) throw new Error(`未找到标签页 "${a.tabId}"`)
+        manager.revealTabOnce(sessionId, switched.tabId, switched.navState.url || undefined)
       } else if (a.action === 'close') {
         const target = a.tabId || manager.getActiveTab(sessionId)?.tabId
         if (target) await manager.closeTab(sessionId, target)
+      } else if (a.action === 'list') {
+        const active = manager.getActiveTab(sessionId)
+        if (active) manager.revealTabOnce(sessionId, active.tabId, active.navState.url || undefined)
       }
       return { tabs: manager.listTabs(sessionId) }
     },
@@ -808,6 +833,7 @@ export function createPilotBrowserTools(
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const timeout = Math.max(200, Math.min(30_000, a.timeoutMs ?? 10_000))
       manager.setHud(tab, 'observing', '正在等待页面响应…', 'ai')
       try {
@@ -877,11 +903,17 @@ export function createPilotBrowserTools(
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
-      const value = await raceWithSignal(
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
+      if (tab.pendingDialog) {
+        throw new Error(`页面存在未处理的原生对话框 (${tab.pendingDialog.info.type})，无法执行 eval`)
+      }
+      const value = await raceWithTimeoutAndSignal(
         tab.page.evaluate((expr) => {
           // eslint-disable-next-line no-eval
           return (0, eval)(expr)
         }, a.expression),
+        15_000,
+        'eval',
         exec.signal,
       )
       void tab.screencast.captureSnapshotFrame()
@@ -931,6 +963,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       manager.emitCursor(tab, { action: 'hide', x: tab.cursorPos.x, y: tab.cursorPos.y })
       manager.setHud(tab, 'waiting_human', `等待您接管：${a.reason}`, 'human')
       manager.recordAction(tab, 'human', '请求用户接管操作', a.reason)
@@ -987,6 +1020,7 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       manager.setHud(tab, 'observing', a.query ? `正在检索「${a.query.slice(0, 18)}」…` : '正在提取页面正文…', 'ai')
       try {
         if (a.acrossTabs && a.query?.trim()) {
@@ -1069,6 +1103,7 @@ export function createPilotBrowserTools(
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       let clip = undefined
       if (a.ref) {
         const target = await resolveTargetPoint(tab, { ref: a.ref }, exec.signal)
@@ -1148,6 +1183,7 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
 
       if (a.action === 'download_list') {
         return { ok: true, summary: `${tab.downloads.length} download(s)`, json: JSON.stringify(tab.downloads) }
@@ -1163,9 +1199,9 @@ export function createPilotBrowserTools(
         if (!a.ref) throw new Error('select_option 需要提供 <select> 元素的 ref')
         const target = await resolveRefTarget(tab, a.ref, exec.signal)
         if (!target) throw new Error(`未找到或已过期的引用元素 "${a.ref}"，请重新 snapshot`)
-        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
         const res = await selectOptionOnTarget(tab, target, { value: a.value, label: a.label }, exec.signal)
-        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
         manager.recordAction(tab, 'click', `选择下拉项「${res.selectedText || res.selectedValue}」`)
         return { ok: true, summary: `Selected "${res.selectedText}" (value=${res.selectedValue})`, ...(observed ? { observed } : {}) }
       }
@@ -1173,9 +1209,9 @@ export function createPilotBrowserTools(
       if (a.action === 'drag') {
         const from = await resolveTargetPoint(tab, { ref: a.ref, x: a.fromX, y: a.fromY }, exec.signal)
         const to = await resolveTargetPoint(tab, { ref: a.targetRef, x: a.toX, y: a.toY }, exec.signal)
-        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+        const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
         await aiDrag(manager, tab, { from, to, signal: exec.signal })
-        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+        const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
         manager.recordAction(tab, 'click', '执行拖拽操作')
         return { ok: true, summary: `Dragged (${from.x},${from.y}) -> (${to.x},${to.y})`, ...(observed ? { observed } : {}) }
       }
@@ -1280,8 +1316,9 @@ export function createPilotBrowserTools(
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       await manager.waitIfPaused(tab, exec.signal)
       manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
 
-      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length)
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
       const results: string[] = []
       let stoppedReason: string | undefined
 
@@ -1342,7 +1379,7 @@ export function createPilotBrowserTools(
         }
       }
 
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length))
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
       manager.recordAction(tab, 'batch', `批量执行 ${results.length}/${a.steps.length} 步`, stoppedReason)
       return {
         completed: results.length,
@@ -1386,6 +1423,7 @@ export function createPilotBrowserTools(
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
       const snap = tab.diagnostics.getSnapshot({ onlyErrors: a.onlyErrors, limit: a.limit, clear: a.clear })
       const lines: string[] = [
         `Console (${snap.consoleEntries.length}):`,
@@ -1406,6 +1444,173 @@ export function createPilotBrowserTools(
     },
   }
 
+  const drawCurveTool: ToolDefinitionLike = {
+    name: 'pilot_browser_draw_curve',
+    description:
+      'Draw one or more smooth curves or freehand strokes on a canvas/whiteboard using virtual pointer drag events (supports catmull_rom, quadratic, cubic Bezier, and polyline). Pass ref + coordSpace="element_normalized" (0..1) or "element" (local px) for accurate target drawing.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        points: {
+          type: 'array',
+          description: 'Single stroke control points [{x, y}, ...]. Use either points or strokes.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+            },
+            required: ['x', 'y'],
+          },
+        },
+        mode: {
+          type: 'string',
+          enum: ['catmull_rom', 'quadratic', 'cubic', 'polyline'],
+          description: 'Curve interpolation mode (default catmull_rom).',
+        },
+        closed: { type: 'boolean', description: 'Close the curve loop (catmull_rom/polyline).' },
+        steps: { type: 'number', description: 'Total sampled points per stroke (4-300, auto when omitted).' },
+        strokes: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: 'Multiple strokes drawn sequentially (lifting pointer between strokes).',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              points: {
+                type: 'array',
+                minItems: 2,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    x: { type: 'number' },
+                    y: { type: 'number' },
+                  },
+                  required: ['x', 'y'],
+                },
+              },
+              mode: { type: 'string', enum: ['catmull_rom', 'quadratic', 'cubic', 'polyline'] },
+              closed: { type: 'boolean' },
+              steps: { type: 'number' },
+              label: { type: 'string' },
+            },
+            required: ['points'],
+          },
+        },
+        ref: { type: 'string', description: 'Optional target canvas/element ref from pilot_browser_snapshot.' },
+        coordSpace: {
+          type: 'string',
+          enum: ['viewport', 'element', 'element_normalized'],
+          description: 'Coordinate space: defaults to "element" when ref is given, otherwise "viewport".',
+        },
+        stepDelayMs: { type: 'number', description: 'Delay between move samples in ms (0-40, default 8).' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
+        tabId: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          drew: { type: 'boolean' },
+          strokeCount: { type: 'number' },
+          totalPoints: { type: 'number' },
+          observed: { type: 'string' },
+        },
+        required: ['drew', 'strokeCount', 'totalPoints'],
+      },
+      render: (_args, val) => {
+        const v = val as { strokeCount: number; totalPoints: number; observed?: string }
+        return [{
+          type: 'text',
+          text: `Drew ${v.strokeCount} stroke(s) (${v.totalPoints} sampled points).${v.observed ? ` | Observed: ${v.observed}` : ''}`,
+        }]
+      },
+    },
+    presentCall: (args) => {
+      const a = args as { strokes?: unknown[] }
+      const count = Array.isArray(a?.strokes) ? a.strokes.length : 1
+      return { card: 'generic', title: `绘制 ${count} 条曲线笔画`, kind: 'other', rawInput: args }
+    },
+    async execute(args, exec) {
+      const a = (args ?? {}) as {
+        points?: Point2D[]
+        mode?: CurveMode
+        closed?: boolean
+        steps?: number
+        strokes?: Array<{
+          points: Point2D[]
+          mode?: CurveMode
+          closed?: boolean
+          steps?: number
+          label?: string
+        }>
+        ref?: string
+        coordSpace?: CoordSpace
+        stepDelayMs?: number
+        button?: 'left' | 'right' | 'middle'
+        tabId?: string
+      }
+      const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
+      tracker?.registerAgentFromExec(sessionId, exec.agent)
+      const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
+      await manager.waitIfPaused(tab, exec.signal)
+      manager.setActiveTab(sessionId, tab.tabId)
+      manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
+
+      const rawStrokes = Array.isArray(a.strokes) && a.strokes.length > 0
+        ? a.strokes.slice(0, 20)
+        : Array.isArray(a.points) && a.points.length >= 2
+          ? [{ points: a.points, mode: a.mode, closed: a.closed, steps: a.steps }]
+          : []
+      if (rawStrokes.length === 0) {
+        throw new Error('必须提供 points（至少 2 个点）或非空 strokes 数组')
+      }
+
+      const coordSpace: CoordSpace = a.coordSpace ?? (a.ref ? 'element' : 'viewport')
+      let bbox: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+      if (a.ref) {
+        const resolved = await resolveTargetPoint(tab, { ref: a.ref }, exec.signal)
+        bbox = resolved.bbox
+      } else if (coordSpace !== 'viewport') {
+        throw new Error(`coordSpace="${coordSpace}" 需要同时提供目标元素 ref`)
+      }
+
+      const sampled = rawStrokes.map((s) => {
+        const transformed = transformStrokePoints(s.points, coordSpace, bbox)
+        const pts = sampleCurvePoints(transformed, s.mode ?? a.mode ?? 'catmull_rom', {
+          closed: s.closed ?? a.closed,
+          steps: s.steps ?? a.steps,
+          viewport: tab.viewport,
+        })
+        return { points: pts, label: s.label }
+      })
+
+      const before = await capturePreActionState(tab, manager.listTabs(sessionId).length, exec.signal)
+      const drawRes = await aiDrawCurve(manager, tab, {
+        strokes: sampled,
+        button: a.button,
+        stepDelayMs: a.stepDelayMs,
+        signal: exec.signal,
+      })
+      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
+      manager.recordAction(tab, 'draw', `绘制 ${drawRes.strokeCount} 条曲线 (${drawRes.totalPoints} 点)`)
+      await maybePauseForCaptcha(manager, tab, exec.signal)
+      return {
+        drew: true,
+        strokeCount: drawRes.strokeCount,
+        totalPoints: drawRes.totalPoints,
+        ...(observed ? { observed } : {}),
+      }
+    },
+  }
+
   return [
     openTool,
     snapshotTool,
@@ -1416,6 +1621,7 @@ export function createPilotBrowserTools(
     scrollTool,
     pressTool,
     interactTool,
+    drawCurveTool,
     batchTool,
     screenshotTool,
     diagnosticsTool,
@@ -1467,7 +1673,7 @@ export function registerPilotBrowserTools(
 
   const activateTool: ToolDefinitionLike = {
     name: 'pilot_browser_activate',
-    description: 'Unlock all 16 Pilot Browser tools (snapshot, read, click, type, batch, screenshot, diagnostics, etc.) for this session.',
+    description: `Unlock all ${PILOT_TOOL_NAMES.length} Pilot Browser tools (snapshot, read, click, type, draw_curve, batch, screenshot, diagnostics, etc.) for this session.`,
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     output: {
       schema: {

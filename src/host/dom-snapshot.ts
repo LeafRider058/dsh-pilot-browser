@@ -1,7 +1,7 @@
 /** Zero-DOM-pollution CDP AXTree + Shadow DOM / OOPIF hybrid snapshot engine & observed delta helpers. */
 
 import type { ElementBBox } from '../shared/protocol.ts'
-import { raceWithSignal } from './abort-utils.ts'
+import { raceWithTimeoutAndSignal } from './abort-utils.ts'
 import type { ManagedTab } from './browser-session-manager.ts'
 
 export interface SnapshotRefTarget {
@@ -103,11 +103,18 @@ function collectFrameIds(node: FrameTreeNode | undefined, out: string[], limit =
 async function getBBoxByBackendNodeId(
   tab: ManagedTab,
   backendNodeId: number,
+  signal?: AbortSignal,
 ): Promise<ElementBBox | null> {
+  if (tab.page.isClosed() || tab.pendingDialog) return null
   try {
-    const model = await tab.cdp.send('DOM.getBoxModel', { backendNodeId }) as {
-      model?: { border?: number[]; content?: number[] }
-    }
+    const model = await raceWithTimeoutAndSignal(
+      tab.cdp.send('DOM.getBoxModel', { backendNodeId }) as Promise<{
+        model?: { border?: number[]; content?: number[] }
+      }>,
+      1_200,
+      'DOM.getBoxModel',
+      signal,
+    )
     const quad = model?.model?.border ?? model?.model?.content
     if (Array.isArray(quad) && quad.length >= 8) {
       const xs = [quad[0], quad[2], quad[4], quad[6]]
@@ -125,47 +132,68 @@ async function getBBoxByBackendNodeId(
         }
       }
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err
     // Fallback below
   }
 
   try {
-    const resolved = await tab.cdp.send('DOM.resolveNode', { backendNodeId }) as {
-      object?: { objectId?: string }
-    }
+    const resolved = await raceWithTimeoutAndSignal(
+      tab.cdp.send('DOM.resolveNode', { backendNodeId }) as Promise<{
+        object?: { objectId?: string }
+      }>,
+      1_200,
+      'DOM.resolveNode',
+      signal,
+    )
     const objectId = resolved?.object?.objectId
     if (!objectId) return null
-    const evalRes = await tab.cdp.send('Runtime.callFunctionOn', {
-      objectId,
-      functionDeclaration: `function() {
-        const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;
-        if (!r || r.width < 2 || r.height < 2) return null;
-        return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
-      }`,
-      returnByValue: true,
-    }) as { result?: { value?: ElementBBox | null } }
+    const evalRes = await raceWithTimeoutAndSignal(
+      tab.cdp.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: `function() {
+          const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;
+          if (!r || r.width < 2 || r.height < 2) return null;
+          return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+        }`,
+        returnByValue: true,
+      }) as Promise<{ result?: { value?: ElementBBox | null } }>,
+      1_200,
+      'Runtime.callFunctionOn',
+      signal,
+    )
     return evalRes?.result?.value ?? null
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err
     return null
   }
 }
 
-export async function capturePreActionState(tab: ManagedTab, tabCount: number): Promise<ActionPreState> {
+export async function capturePreActionState(
+  tab: ManagedTab,
+  tabCount: number,
+  signal?: AbortSignal,
+): Promise<ActionPreState> {
   let scrollX = 0
   let scrollY = 0
   let title = tab.navState.title
-  if (!tab.page.isClosed()) {
+  if (!tab.page.isClosed() && !tab.pendingDialog) {
     try {
-      const st = await tab.page.evaluate(() => ({
-        x: Math.round(window.scrollX),
-        y: Math.round(window.scrollY),
-        title: document.title || '',
-      }))
+      const st = await raceWithTimeoutAndSignal(
+        tab.page.evaluate(() => ({
+          x: Math.round(window.scrollX),
+          y: Math.round(window.scrollY),
+          title: document.title || '',
+        })),
+        2_000,
+        'capturePreActionState',
+        signal,
+      )
       scrollX = st.x
       scrollY = st.y
       title = st.title || title
-    } catch {
-      // ignore
+    } catch (err) {
+      if (signal?.aborted) throw err
     }
   }
   return {
@@ -181,6 +209,7 @@ export async function computeObservedDelta(
   tab: ManagedTab,
   before: ActionPreState,
   tabCount: number,
+  signal?: AbortSignal,
 ): Promise<ObservedChange> {
   const afterUrl = tab.page.isClosed() ? tab.navState.url : tab.page.url()
   let afterTitle = before.title
@@ -188,30 +217,35 @@ export async function computeObservedDelta(
   let afterScrollY = before.scrollY
   let focused = ''
 
-  if (!tab.page.isClosed()) {
+  if (!tab.page.isClosed() && !tab.pendingDialog) {
     try {
-      const st = await tab.page.evaluate(() => {
-        const ae = document.activeElement
-        let focusDesc = ''
-        if (ae && ae !== document.body && ae !== document.documentElement) {
-          focusDesc = ae.tagName.toLowerCase()
-          if (ae.id) focusDesc += `#${ae.id}`
-          const lbl = ae.getAttribute('aria-label') || ae.getAttribute('placeholder') || ''
-          if (lbl) focusDesc += `[${lbl.slice(0, 30)}]`
-        }
-        return {
-          title: document.title || '',
-          x: Math.round(window.scrollX),
-          y: Math.round(window.scrollY),
-          focusDesc,
-        }
-      })
+      const st = await raceWithTimeoutAndSignal(
+        tab.page.evaluate(() => {
+          const ae = document.activeElement
+          let focusDesc = ''
+          if (ae && ae !== document.body && ae !== document.documentElement) {
+            focusDesc = ae.tagName.toLowerCase()
+            if (ae.id) focusDesc += `#${ae.id}`
+            const lbl = ae.getAttribute('aria-label') || ae.getAttribute('placeholder') || ''
+            if (lbl) focusDesc += `[${lbl.slice(0, 30)}]`
+          }
+          return {
+            title: document.title || '',
+            x: Math.round(window.scrollX),
+            y: Math.round(window.scrollY),
+            focusDesc,
+          }
+        }),
+        2_500,
+        'computeObservedDelta',
+        signal,
+      )
       afterTitle = st.title
       afterScrollX = st.x
       afterScrollY = st.y
       focused = st.focusDesc
-    } catch {
-      // ignore
+    } catch (err) {
+      if (signal?.aborted) throw err
     }
   }
 
@@ -249,48 +283,89 @@ export async function capturePageSnapshot(
   const rev = tab.snapshotRev
   const collected: Array<Omit<SnapshotRefTarget, 'ref'>> = []
 
+  if (tab.pendingDialog) {
+    const dlg = tab.pendingDialog.info
+    const formattedText = [
+      `Page: ${tab.navState.title || '(untitled)'}`,
+      `URL: ${tab.navState.url || tab.page.url()}`,
+      `SnapshotRev: #${rev} | Viewport: ${tab.viewport.width}x${tab.viewport.height}`,
+      '',
+      `[WAITING_HUMAN] 页面存在未处理的原生对话框 (${dlg.type}): ${dlg.message}`,
+      '请先等待用户在侧边栏确认或取消该对话框后再继续操作。',
+    ].join('\n')
+    return {
+      url: tab.navState.url || tab.page.url(),
+      title: tab.navState.title || '',
+      snapshotRev: rev,
+      viewport: { width: tab.viewport.width, height: tab.viewport.height },
+      scroll: { x: 0, y: 0, maxX: 0, maxY: 0 },
+      elements: [],
+      summary: '',
+      formattedText,
+    }
+  }
+
   // 1. Primary pass: CDP Accessibility Tree (zero DOM mutation, supports OOPIF child frames)
+  const axDeadline = Date.now() + 8_000
   try {
-    await tab.cdp.send('Accessibility.enable').catch(() => undefined)
-    await tab.cdp.send('DOM.enable').catch(() => undefined)
+    await raceWithTimeoutAndSignal(
+      tab.cdp.send('Accessibility.enable').catch(() => undefined),
+      2_000,
+      'Accessibility.enable',
+      options?.signal,
+    ).catch((err) => { if (options?.signal?.aborted) throw err })
+    await raceWithTimeoutAndSignal(
+      tab.cdp.send('DOM.enable').catch(() => undefined),
+      2_000,
+      'DOM.enable',
+      options?.signal,
+    ).catch((err) => { if (options?.signal?.aborted) throw err })
 
     const axFrames: Array<{ frameIndex: number; nodes: RawAxNode[] }> = []
-    const mainAx = await raceWithSignal(
+    const mainAx = await raceWithTimeoutAndSignal(
       tab.cdp.send('Accessibility.getFullAXTree') as Promise<{ nodes?: RawAxNode[] }>,
+      6_000,
+      'Accessibility.getFullAXTree',
       options?.signal,
     )
     if (Array.isArray(mainAx?.nodes)) {
       axFrames.push({ frameIndex: 0, nodes: mainAx.nodes })
     }
 
-    const frameTree = await raceWithSignal(
+    const frameTree = await raceWithTimeoutAndSignal(
       tab.cdp.send('Page.getFrameTree') as Promise<{ frameTree?: FrameTreeNode }>,
+      3_000,
+      'Page.getFrameTree',
       options?.signal,
     ).catch(() => null)
     const childFrameIds: string[] = []
     collectFrameIds(frameTree?.frameTree, childFrameIds, 6)
     for (let i = 0; i < childFrameIds.length; i += 1) {
+      if (Date.now() > axDeadline) break
       try {
-        const subAx = await raceWithSignal(
+        const subAx = await raceWithTimeoutAndSignal(
           tab.cdp.send('Accessibility.getFullAXTree', { frameId: childFrameIds[i] }) as Promise<{ nodes?: RawAxNode[] }>,
+          3_000,
+          'Accessibility.getFullAXTree:child',
           options?.signal,
         )
         if (Array.isArray(subAx?.nodes)) {
           axFrames.push({ frameIndex: i + 1, nodes: subAx.nodes })
         }
-      } catch {
+      } catch (err) {
+        if (options?.signal?.aborted) throw err
         // ignore detached or restricted frames
       }
     }
 
     for (const frame of axFrames) {
       for (const node of frame.nodes) {
-        if (collected.length >= maxElements) break
+        if (collected.length >= maxElements || Date.now() > axDeadline) break
         if (node.ignored || !node.backendDOMNodeId) continue
         const role = String(node.role?.value || '').toLowerCase()
         if (!INTERACTIVE_AX_ROLES.has(role)) continue
 
-        const bbox = await getBBoxByBackendNodeId(tab, node.backendDOMNodeId)
+        const bbox = await getBBoxByBackendNodeId(tab, node.backendDOMNodeId, options?.signal)
         if (!bbox) continue
         if (bbox.y + bbox.height < -40 || bbox.y > tab.viewport.height + 1200) continue
 
@@ -339,7 +414,7 @@ export async function capturePageSnapshot(
   }
 
   // 2. Read-only Shadow-DOM-piercing JS scan (no DOM attributes written!) + page summary
-  const domScan = await raceWithSignal(
+  const domScan = await raceWithTimeoutAndSignal(
     tab.page.evaluate(
       ({ limit, summaryCap }) => {
         const selector = [
@@ -549,6 +624,8 @@ export async function capturePageSnapshot(
       },
       { limit: maxElements, summaryCap: maxSummaryChars },
     ),
+    6_000,
+    'capturePageSnapshot:domScan',
     options?.signal,
   )
 
@@ -621,6 +698,7 @@ export async function resolveRefTarget(
   ref: string,
   signal?: AbortSignal,
 ): Promise<SnapshotRefTarget | null> {
+  if (tab.page.isClosed() || tab.pendingDialog) return null
   const cleanRef = ref.trim().replace(/^\[|\]$/g, '')
   const cached = tab.refMap.get(cleanRef)
   if (!cached || cached.snapshotRev !== tab.snapshotRev) {
@@ -629,11 +707,18 @@ export async function resolveRefTarget(
 
   if (cached.backendNodeId) {
     try {
-      await raceWithSignal(
+      await raceWithTimeoutAndSignal(
         tab.cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: cached.backendNodeId }).catch(() => undefined),
+        2_500,
+        'DOM.scrollIntoViewIfNeeded',
         signal,
       )
-      const liveBBox = await raceWithSignal(getBBoxByBackendNodeId(tab, cached.backendNodeId), signal)
+      const liveBBox = await raceWithTimeoutAndSignal(
+        getBBoxByBackendNodeId(tab, cached.backendNodeId, signal),
+        2_000,
+        'resolveRefTarget:bbox',
+        signal,
+      )
       if (!liveBBox) return null
       const updated: SnapshotRefTarget = {
         ...cached,
@@ -643,14 +728,15 @@ export async function resolveRefTarget(
       }
       tab.refMap.set(cleanRef, updated)
       return updated
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err
       return null
     }
   }
 
   if (cached.selector) {
     try {
-      const live = await raceWithSignal(
+      const live = await raceWithTimeoutAndSignal(
         tab.page.evaluate((sel) => {
           const findDeep = (root: Document | ShadowRoot): Element | null => {
             try {
@@ -686,6 +772,8 @@ export async function resolveRefTarget(
             cy: Math.round(rect.top + rect.height / 2),
           }
         }, cached.selector),
+        3_000,
+        'resolveRefTarget:selector',
         signal,
       )
       if (!live) return null
@@ -697,7 +785,8 @@ export async function resolveRefTarget(
       }
       tab.refMap.set(cleanRef, updated)
       return updated
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err
       return null
     }
   }

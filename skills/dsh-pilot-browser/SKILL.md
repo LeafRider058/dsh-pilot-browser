@@ -10,6 +10,7 @@ whenToUse: Use whenever browsing websites, verifying web apps, filling forms, or
    - For reading articles, docs, or answering questions from a long page, prefer `pilot_browser_read` with a focused `query` (BM25 ranking saves 80%+ tokens).
    - For interacting with controls, call `pilot_browser_snapshot` and use the returned `[eN]` refs. Refs invalidate automatically after navigation.
    - For visual layout, charts, Canvas UIs, or debugging alignment, use `pilot_browser_screenshot` (pass `annotate: true` to overlay `[eN]` boxes).
+   - For drawing smooth curves, arcs, signatures, or multi-stroke sketches on a `<canvas>` or whiteboard, use `pilot_browser_draw_curve` (supports `catmull_rom`, `quadratic`, `cubic`, `polyline`, multi-stroke `strokes`, and `ref` + `coordSpace: "element_normalized"`).
 
 2. **Batch multi-step workflows**:
    - When filling multi-field forms or executing predictable click/type/press sequences, prefer `pilot_browser_batch` (up to 12 steps) instead of separate single-step turns.

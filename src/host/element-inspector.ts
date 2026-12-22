@@ -3,7 +3,7 @@
 import { mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ElementBBox, PickedElementInfo } from '../shared/protocol.ts'
-import { raceWithSignal } from './abort-utils.ts'
+import { raceWithTimeoutAndSignal } from './abort-utils.ts'
 import type { ManagedTab } from './browser-session-manager.ts'
 import { capturePageSnapshot } from './dom-snapshot.ts'
 import { defaultScreenshotsDir } from './settings-store.ts'
@@ -16,9 +16,9 @@ export async function inspectElementAtPoint(
   y: number,
   signal?: AbortSignal,
 ): Promise<PickedElementInfo | null> {
-  if (tab.page.isClosed()) return null
+  if (tab.page.isClosed() || tab.pendingDialog) return null
   try {
-    const info = await raceWithSignal(
+    const info = await raceWithTimeoutAndSignal(
       tab.page.evaluate(
         ({ px, py }) => {
           const deepElementFromPoint = (root: Document | ShadowRoot, cx: number, cy: number): Element | null => {
@@ -101,6 +101,8 @@ export async function inspectElementAtPoint(
         },
         { px: Math.round(x), py: Math.round(y) },
       ),
+      3_000,
+      'inspectElementAtPoint',
       signal,
     )
     return info
@@ -141,7 +143,7 @@ export async function captureTabScreenshot(
     }))
     if (items.length > 0) {
       overlayInjected = true
-      await raceWithSignal(
+      await raceWithTimeoutAndSignal(
         tab.page.evaluate((boxes) => {
           const prev = document.getElementById('__dpb_som_overlay__')
           if (prev) prev.remove()
@@ -161,6 +163,8 @@ export async function captureTabScreenshot(
           }
           document.documentElement.appendChild(host)
         }, items),
+        2_000,
+        'screenshot:overlay',
         opts?.signal,
       ).catch(() => {
         overlayInjected = false
@@ -178,21 +182,28 @@ export async function captureTabScreenshot(
   }
 
   try {
-    await raceWithSignal(
+    await raceWithTimeoutAndSignal(
       tab.page.screenshot({
         path: outPath,
         type: format,
+        timeout: 10_000,
         ...(format === 'jpeg' ? { quality: 85 } : {}),
         ...(opts?.fullPage ? { fullPage: true } : {}),
         ...(clipRect ? { clip: clipRect } : {}),
       }),
+      12_000,
+      'screenshot',
       opts?.signal,
     )
   } finally {
     if (overlayInjected && !tab.page.isClosed()) {
-      await tab.page.evaluate(() => {
-        document.getElementById('__dpb_som_overlay__')?.remove()
-      }).catch(() => undefined)
+      await raceWithTimeoutAndSignal(
+        tab.page.evaluate(() => {
+          document.getElementById('__dpb_som_overlay__')?.remove()
+        }),
+        2_000,
+        'screenshot:removeOverlay',
+      ).catch(() => undefined)
     }
   }
 
