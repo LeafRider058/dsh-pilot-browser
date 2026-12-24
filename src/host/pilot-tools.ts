@@ -292,16 +292,16 @@ export function createPilotBrowserTools(
 ): ToolDefinitionLike[] {
   const openTool: ToolDefinitionLike = {
     name: 'pilot_browser_open',
-    description: 'Open an HTTP(S) URL in the DSH right-sidebar browser without stealing host OS mouse/keyboard focus.',
+    description: 'Open an HTTP(S) URL in the sidebar browser without stealing OS focus.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        url: { type: 'string', description: 'Target URL or domain (e.g. https://github.com)' },
-        tabId: { type: 'string', description: 'Optional tab ID; defaults to the active sidebar tab.' },
-        newTab: { type: 'boolean', description: 'If true, open in a new tab.' },
-        includeSnapshot: { type: 'boolean', description: 'Return a compact initial snapshot with [eN] refs (default true).' },
-        maxElements: { type: 'number', description: 'Max interactive elements when includeSnapshot is true (default 60).' },
+        url: { type: 'string', description: 'URL or domain.' },
+        tabId: { type: 'string', description: 'Target tab ID.' },
+        newTab: { type: 'boolean', description: 'Open in a new tab.' },
+        includeSnapshot: { type: 'boolean', description: 'Include initial snapshot (default true).' },
+        maxElements: { type: 'number', description: 'Max elements (default 60).' },
       },
       required: ['url'],
     },
@@ -421,17 +421,17 @@ export function createPilotBrowserTools(
   const snapshotTool: ToolDefinitionLike = {
     name: 'pilot_browser_snapshot',
     description:
-      'Inspect the current page structure, returning compact ARIA/DOM interactive elements with [ref] IDs (e1, e2...) and readable text summary.',
+      'Inspect page structure, returning interactive elements with [eN] refs and text summary.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        tabId: { type: 'string', description: 'Optional tab ID.' },
-        maxElements: { type: 'number', description: 'Max interactive elements to return (10-250, default 120).' },
+        tabId: { type: 'string', description: 'Tab ID.' },
+        maxElements: { type: 'number', description: 'Max elements (10-250, default 120).' },
         mode: {
           type: 'string',
           enum: ['full', 'diff', 'viewport'],
-          description: 'Snapshot mode: "full" (default), "diff" (compact delta vs last snapshot on same URL keeping unchanged refs valid), or "viewport" (only visible in-viewport elements).',
+          description: 'full (default), diff (delta vs last snapshot on same URL), or viewport.',
         },
       },
     },
@@ -502,19 +502,19 @@ export function createPilotBrowserTools(
 
   const clickTool: ToolDefinitionLike = {
     name: 'pilot_browser_click',
-    description: 'Click an interactive element by [ref] from snapshot (preferred) or (x, y) viewport coordinates using the virtual mouse.',
+    description: 'Click an element by [ref], text, or (x, y) coordinates.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        ref: { type: 'string', description: 'Element ref from pilot_browser_snapshot, e.g. "e1".' },
-        text: { type: 'string', description: 'Optional visible text / aria-label to target directly without ref.' },
-        role: { type: 'string', description: 'Optional ARIA role filter when targeting by text (e.g. "button", "link").' },
-        x: { type: 'number', description: 'Fallback viewport X coordinate.' },
-        y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
-        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
-        clickCount: { type: 'number', description: '1 for single click, 2 for double click.' },
-        withSnapshot: { type: 'boolean', description: 'If true, append a compact diff snapshot with refreshed [eN] refs after clicking.' },
+        ref: { type: 'string', description: 'Snapshot ref (e.g. "e1").' },
+        text: { type: 'string', description: 'Target text/aria-label without ref.' },
+        role: { type: 'string', description: 'ARIA role filter for text.' },
+        x: { type: 'number', description: 'Fallback X.' },
+        y: { type: 'number', description: 'Fallback Y.' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Button (default left).' },
+        clickCount: { type: 'number', description: '1 single, 2 double.' },
+        withSnapshot: { type: 'boolean', description: 'Append diff snapshot after click.' },
         tabId: { type: 'string' },
       },
     },
@@ -602,10 +602,15 @@ export function createPilotBrowserTools(
       const observed = formatObservedDelta(delta)
       manager.recordAction(tab, 'click', `点击${target.label ? `「${target.label}」` : ` (${target.x}, ${target.y})`}`)
       const captchaDetected = pauseForDetectedCaptcha(manager, tab, captcha)
-      const snapshot =
-        a.withSnapshot === true && !captchaDetected && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
-          : undefined
+      let snapshot: string | undefined
+      if (a.withSnapshot === true && !captchaDetected && !tab.pendingDialog) {
+        if (delta.urlChanged) {
+          await waitForSpaContentIfEmpty(tab, { maxWaitMs: 650, quietMs: 120, signal: exec.signal })
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 0, signal: exec.signal })
+        } else {
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
+        }
+      }
       return {
         clicked: true,
         x: target.x,
@@ -621,18 +626,18 @@ export function createPilotBrowserTools(
 
   const typeTool: ToolDefinitionLike = {
     name: 'pilot_browser_type',
-    description: 'Type text (supports Chinese/Unicode) into an element by [ref] or current focus, optionally clearing first or pressing Enter.',
+    description: 'Type Unicode text into [ref], targetText, or focus; optional clear/submit.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         text: { type: 'string', description: 'Text to type.' },
-        ref: { type: 'string', description: 'Optional element ref to focus first.' },
-        targetText: { type: 'string', description: 'Optional input placeholder/label to target directly without ref.' },
-        role: { type: 'string', description: 'Optional ARIA role filter when targeting by targetText.' },
-        clear: { type: 'boolean', description: 'Clear existing input before typing.' },
+        ref: { type: 'string', description: 'Element ref.' },
+        targetText: { type: 'string', description: 'Input label/placeholder without ref.' },
+        role: { type: 'string', description: 'ARIA role filter.' },
+        clear: { type: 'boolean', description: 'Clear before typing.' },
         submit: { type: 'boolean', description: 'Press Enter after typing.' },
-        withSnapshot: { type: 'boolean', description: 'If true, append a compact diff snapshot with refreshed [eN] refs after typing.' },
+        withSnapshot: { type: 'boolean', description: 'Append diff snapshot after typing.' },
         tabId: { type: 'string' },
       },
       required: ['text'],
@@ -688,12 +693,18 @@ export function createPilotBrowserTools(
         submit: a.submit,
         signal: exec.signal,
       })
-      const observed = formatObservedDelta(await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal))
+      const delta = await computeObservedDelta(tab, before, manager.listTabs(sessionId).length, exec.signal)
+      const observed = formatObservedDelta(delta)
       manager.recordAction(tab, 'type', `输入文本${target?.label ? `「${target.label}」` : ''}`, a.text.slice(0, 32))
-      const snapshot =
-        a.withSnapshot === true && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
-          : undefined
+      let snapshot: string | undefined
+      if (a.withSnapshot === true && !tab.pendingDialog) {
+        if (delta.urlChanged) {
+          await waitForSpaContentIfEmpty(tab, { maxWaitMs: 650, quietMs: 120, signal: exec.signal })
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 0, signal: exec.signal })
+        } else {
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
+        }
+      }
       return {
         typed: true,
         length: a.text.length,
@@ -1590,10 +1601,15 @@ export function createPilotBrowserTools(
       if (captchaDetected && !stoppedReason) {
         stoppedReason = `captcha(${captchaDetected.kind})`
       }
-      const snapshot =
-        a.withSnapshot === true && !stoppedReason && !tab.pendingDialog
-          ? await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
-          : undefined
+      let snapshot: string | undefined
+      if (a.withSnapshot === true && !stoppedReason && !tab.pendingDialog) {
+        if (delta.urlChanged) {
+          await waitForSpaContentIfEmpty(tab, { maxWaitMs: 650, quietMs: 120, signal: exec.signal })
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 0, signal: exec.signal })
+        } else {
+          snapshot = await captureCompactSnapshotText(tab, { mode: 'diff', settleMs: 25, signal: exec.signal })
+        }
+      }
       manager.recordAction(tab, 'batch', `批量执行 ${results.length}/${a.steps.length} 步`, stoppedReason)
       return {
         completed: results.length,

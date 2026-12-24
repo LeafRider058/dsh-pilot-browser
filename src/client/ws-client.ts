@@ -26,7 +26,13 @@ export interface WsClientCallbacks {
   readonly tabId: string
   readonly getTargetTabId?: () => string | undefined
   readonly followActive?: boolean
-  readonly getViewport: () => { readonly width: number; readonly height: number; readonly dpr: number }
+  readonly getViewport: () => {
+    readonly width: number
+    readonly height: number
+    readonly dpr: number
+    readonly stageWidth?: number
+    readonly stageHeight?: number
+  }
   readonly getInitialUrl: () => string | undefined
   readonly onConnectedChange: (connected: boolean, detail?: string) => void
   readonly onAttached: (msg: Extract<HostMessage, { type: 'attached' }>) => void
@@ -95,6 +101,8 @@ export class PilotBrowserWsClient {
         width: vp.width,
         height: vp.height,
         dpr: vp.dpr,
+        ...(Number.isFinite(vp.stageWidth) && (vp.stageWidth ?? 0) > 0 ? { stageWidth: Math.round(vp.stageWidth!) } : {}),
+        ...(Number.isFinite(vp.stageHeight) && (vp.stageHeight ?? 0) > 0 ? { stageHeight: Math.round(vp.stageHeight!) } : {}),
         initialUrl: this.cb.getInitialUrl(),
       })
     }
@@ -219,8 +227,15 @@ export class PilotBrowserWsClient {
     this.send({ type: 'stop' })
   }
 
-  resize(width: number, height: number, dpr: number): void {
-    this.send({ type: 'resize', width, height, dpr })
+  resize(width: number, height: number, dpr: number, stageWidth?: number, stageHeight?: number): void {
+    this.send({
+      type: 'resize',
+      width,
+      height,
+      dpr,
+      ...(Number.isFinite(stageWidth) && (stageWidth ?? 0) > 0 ? { stageWidth: Math.round(stageWidth!) } : {}),
+      ...(Number.isFinite(stageHeight) && (stageHeight ?? 0) > 0 ? { stageHeight: Math.round(stageHeight!) } : {}),
+    })
   }
 
   setVisibility(visible: boolean): void {

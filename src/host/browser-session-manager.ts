@@ -86,6 +86,7 @@ export interface ManagedTab {
   cursorPos: { x: number; y: number }
   lastCursor?: CursorEventPayload
   viewport: { width: number; height: number; dpr: number }
+  stageSize?: { readonly width: number; readonly height: number }
   navState: TabNavState
   hud: HudState
   onNavState?: (state: TabNavState) => void
@@ -727,6 +728,8 @@ export class BrowserSessionManager {
     const screencast = new ScreencastController({
       cdp,
       getViewport: () => ({ width: managed.viewport.width, height: managed.viewport.height }),
+      getDpr: () => managed.viewport.dpr,
+      getStageSize: () => managed.stageSize,
       getQuality: () => this.getSettings().screencastQuality,
       getFormat: () => this.getSettings().screencastFormat,
       hasSubscribers: () => this.hasTabListeners(managed),
@@ -1129,13 +1132,20 @@ export class BrowserSessionManager {
     options?: {
       readonly targetTabId?: string
       readonly followActive?: boolean
-      readonly viewport?: { readonly width?: number; readonly height?: number; readonly dpr?: number }
+      readonly viewport?: { readonly width?: number; readonly height?: number; readonly dpr?: number; readonly stageWidth?: number; readonly stageHeight?: number }
       readonly isTabOccupied?: (tabKey: string) => boolean
     },
   ): Promise<{ readonly tab: ManagedTab; readonly adopted: boolean }> {
     const applyViewport = async (tab: ManagedTab): Promise<void> => {
       if (options?.viewport) {
-        await this.resize(tab, options.viewport.width, options.viewport.height, options.viewport.dpr)
+        await this.resize(
+          tab,
+          options.viewport.width,
+          options.viewport.height,
+          options.viewport.dpr,
+          options.viewport.stageWidth,
+          options.viewport.stageHeight,
+        )
       }
     }
 
@@ -1512,14 +1522,36 @@ export class BrowserSessionManager {
     this.setHud(tab, 'idle', '就绪 · 自由浏览模式')
   }
 
-  async resize(tab: ManagedTab, width?: number, height?: number, dpr?: number): Promise<void> {
+  async resize(
+    tab: ManagedTab,
+    width?: number,
+    height?: number,
+    dpr?: number,
+    stageWidth?: number,
+    stageHeight?: number,
+  ): Promise<void> {
     const next = clampViewport(width, height, dpr)
-    if (next.width === tab.viewport.width && next.height === tab.viewport.height && next.dpr === tab.viewport.dpr) {
-      return
-    }
+    const vpChanged = next.width !== tab.viewport.width || next.height !== tab.viewport.height || next.dpr !== tab.viewport.dpr
+    const nextStage =
+      Number.isFinite(stageWidth) &&
+      Number.isFinite(stageHeight) &&
+      (stageWidth as number) >= 50 &&
+      (stageHeight as number) >= 50
+        ? { width: Math.round(stageWidth as number), height: Math.round(stageHeight as number) }
+        : undefined
+    const stageChanged = Boolean(
+      nextStage &&
+        (!tab.stageSize ||
+          Math.abs(tab.stageSize.width - nextStage.width) >= 24 ||
+          Math.abs(tab.stageSize.height - nextStage.height) >= 24),
+    )
+    if (!vpChanged && !stageChanged) return
+    if (nextStage) tab.stageSize = nextStage
     tab.viewport = next
     try {
-      await tab.page.setViewportSize({ width: next.width, height: next.height })
+      if (vpChanged) {
+        await tab.page.setViewportSize({ width: next.width, height: next.height })
+      }
       tab.screencast.scheduleRestart()
     } catch {
       // ignore if page closed

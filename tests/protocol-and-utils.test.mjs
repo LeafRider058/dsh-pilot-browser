@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
@@ -30,6 +30,7 @@ import { SettingsStore } from '../src/host/settings-store.ts'
 import { abortReasonOf, raceWithDialogOrTimeout, raceWithSignal, raceWithTimeoutAndSignal } from '../src/host/abort-utils.ts'
 import { sampleCurvePoints, transformStrokePoints } from '../src/host/curve-math.ts'
 import { buildSnapshotDiff } from '../src/host/dom-snapshot.ts'
+import { pruneOldScreenshots } from '../src/host/element-inspector.ts'
 import { resolveHttpUrl, resolveWsUrl } from '../src/client/transport-url.ts'
 import { apply as applyHost } from '../lib/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -1392,4 +1393,84 @@ test('buildSnapshotDiff preserves unchanged refs, reports deltas, and omits iden
     { x: 0, y: 0, maxX: 0, maxY: 0 },
   )
   assert.equal(diffRewrite.useDiff, false)
+})
+
+test('ScreencastController uses stage size + fast JPEG live stream, caches last frame, and settles to WebP', async () => {
+  const handlers = new Map()
+  const cdpCalls = []
+  const fakeCdp = {
+    on(ev, fn) { handlers.set(ev, fn) },
+    off(ev) { handlers.delete(ev) },
+    async send(method, params) {
+      cdpCalls.push({ method, params })
+      if (method === 'Page.captureScreenshot') {
+        return { data: Buffer.from('RIFFxxxxWEBP').toString('base64') }
+      }
+      return {}
+    },
+  }
+  const emitted = []
+  const sc = new ScreencastController({
+    cdp: fakeCdp,
+    getViewport: () => ({ width: 1366, height: 1951 }),
+    getDpr: () => 2,
+    getStageSize: () => ({ width: 420, height: 600 }),
+    getFormat: () => 'webp',
+    getQuality: () => 80,
+    onFrame: (f) => emitted.push(decodeScreencastFrame(f)),
+  })
+
+  await sc.start()
+  const startCall = cdpCalls.find((c) => c.method === 'Page.startScreencast')
+  assert.ok(startCall, 'expected Page.startScreencast call')
+  assert.equal(startCall.params.format, 'jpeg', 'live stream must use fast JPEG')
+  assert.equal(startCall.params.maxWidth, 840, 'should match stageWidth * dpr')
+  assert.equal(startCall.params.maxHeight, 1200, 'should match stageHeight * dpr')
+
+  const onFrame = handlers.get('Page.screencastFrame')
+  await onFrame({ data: Buffer.from([0xff, 0xd8, 0x09]).toString('base64'), sessionId: 1 })
+  assert.ok(sc.getLastEncodedFrame() instanceof Uint8Array, 'last encoded frame must be cached')
+
+  // Wait for settle-sharp WebP capture (180ms debounce)
+  await new Promise((r) => setTimeout(r, 260))
+  const shotCall = cdpCalls.find((c) => c.method === 'Page.captureScreenshot')
+  assert.ok(shotCall, 'expected settle-sharp Page.captureScreenshot after live motion stops')
+  assert.equal(shotCall.params.format, 'webp', 'settle-sharp frame should use WebP')
+
+  await sc.dispose()
+  assert.equal(sc.getLastEncodedFrame(), null, 'dispose must clear cached frame')
+})
+
+test('pruneOldScreenshots removes expired and excess shot-* files without touching unrelated files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dpb-prune-'))
+  try {
+    const now = Date.now()
+    const make = (name, ageMs) => {
+      const p = join(dir, name)
+      writeFileSync(p, 'x')
+      const t = (now - ageMs) / 1000
+      utimesSync(p, t, t)
+      return p
+    }
+    make('shot-1-1.png', 1000)
+    make('shot-2-2.png', 2000)
+    make('shot-3-3.png', 3000)
+    make('shot-4-4.png', 4000)
+    make('shot-5-5.png', 120_000)
+    make('shot-6-6.png', 180_000)
+    make('keep-me.png', 300_000)
+
+    const removed = pruneOldScreenshots(dir, { maxFiles: 3, maxAgeMs: 60_000 })
+    assert.equal(removed, 3, 'should remove 1 excess + 2 expired shot-* files')
+    const left = readFileSync
+    assert.ok(left(join(dir, 'shot-1-1.png')))
+    assert.ok(left(join(dir, 'shot-2-2.png')))
+    assert.ok(left(join(dir, 'shot-3-3.png')))
+    assert.ok(left(join(dir, 'keep-me.png')))
+    assert.throws(() => left(join(dir, 'shot-4-4.png')))
+    assert.throws(() => left(join(dir, 'shot-5-5.png')))
+    assert.throws(() => left(join(dir, 'shot-6-6.png')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

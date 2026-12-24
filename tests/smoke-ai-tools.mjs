@@ -162,6 +162,7 @@ const PHASE2_HTML = `<!doctype html>
   <button id="keep-btn" onclick="window.__keepClicks = (window.__keepClicks || 0) + 1">Keep Action</button>
   <button id="heal-btn" onclick="window.__healClicks = (window.__healClicks || 0) + 1">Self Heal Target</button>
   <button id="text-btn" onclick="window.__textClicks = (window.__textClicks || 0) + 1">Direct Text Click</button>
+  <a id="to-spa" href="/spa-delay" style="margin-left:12px;color:#60a5fa;">Go To SPA</a>
   <div id="dyn"></div>
   <script>
     window.__keepClicks = 0;
@@ -658,6 +659,10 @@ try {
   const stableWait = await tools.get('pilot_browser_wait').execute({ domStableMs: 120, withSnapshot: true }, p2Exec)
   assert.equal(stableWait.satisfied, true)
   assert.ok(typeof stableWait.snapshot === 'string' && stableWait.snapshot.includes('SnapshotRev: #'))
+
+  // click triggering SPA navigation with withSnapshot auto-waits for hydration
+  const spaNavClick = await clickDef.execute({ text: 'Go To SPA', withSnapshot: true }, p2Exec)
+  assert.match(spaNavClick.snapshot || '', /Launch Workspace/, 'expected click(withSnapshot) on URL change to settle SPA content')
 
   lateWs.close()
   revealWs.close()

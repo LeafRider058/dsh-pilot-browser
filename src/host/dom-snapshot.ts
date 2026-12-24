@@ -87,6 +87,37 @@ const INTERACTIVE_AX_ROLES = new Set([
   'treeitem',
 ])
 
+const INTERACTIVE_DOM_SELECTOR = [
+  'a[href]',
+  'button',
+  'input:not([type="hidden"])',
+  'textarea',
+  'select',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[role="combobox"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[contenteditable="true"]',
+  '[onclick]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',')
+
+const CAPTCHA_WIDGET_SELECTORS: ReadonlyArray<readonly [string, string]> = [
+  ['cf-turnstile', '.cf-turnstile, [data-sitekey][class*="turnstile"], input[name="cf-turnstile-response"]'],
+  ['cf-challenge', '#challenge-form, #cf-challenge-running, .cf-browser-verification'],
+  ['g-recaptcha', '.g-recaptcha, [data-sitekey].g-recaptcha'],
+  ['h-captcha', '.h-captcha'],
+  ['geetest', '.geetest_holder, .geetest_panel, .geetest_widget, .geetest_popup_box'],
+  ['tcaptcha', '#tcaptcha_transform, #tcaptcha_iframe, .tcaptcha-transform'],
+  ['aliyun-nc', '#nc_1_wrapper, .nc-container, .aliyun-captcha'],
+  ['yidun', '.yidun_popup, .yidun_panel, .yidun_bgimg'],
+]
+
 interface RawAxNode {
   ignored?: boolean
   role?: { value?: string }
@@ -260,7 +291,7 @@ export async function computeObservedDeltaWithCaptcha(
   if (!tab.page.isClosed() && !tab.pendingDialog) {
     try {
       const st = await raceWithTimeoutAndSignal(
-        tab.page.evaluate((includeCaptcha: boolean) => {
+        tab.page.evaluate(({ includeCaptcha, widgetSelectors }) => {
           const ae = document.activeElement
           let focusDesc = ''
           if (ae && ae !== document.body && ae !== document.documentElement) {
@@ -285,16 +316,6 @@ export async function computeObservedDeltaWithCaptcha(
               const src = frame.getAttribute('src') || ''
               if (src) visibleIframes.push(src)
             }
-            const widgetSelectors: Array<[string, string]> = [
-              ['cf-turnstile', '.cf-turnstile, [data-sitekey][class*="turnstile"], input[name="cf-turnstile-response"]'],
-              ['cf-challenge', '#challenge-form, #cf-challenge-running, .cf-browser-verification'],
-              ['g-recaptcha', '.g-recaptcha, [data-sitekey].g-recaptcha'],
-              ['h-captcha', '.h-captcha'],
-              ['geetest', '.geetest_holder, .geetest_panel, .geetest_widget, .geetest_popup_box'],
-              ['tcaptcha', '#tcaptcha_transform, #tcaptcha_iframe, .tcaptcha-transform'],
-              ['aliyun-nc', '#nc_1_wrapper, .nc-container, .aliyun-captcha'],
-              ['yidun', '.yidun_popup, .yidun_panel, .yidun_bgimg'],
-            ]
             const matchedWidgets: string[] = []
             for (const [id, sel] of widgetSelectors) {
               const nodes = document.querySelectorAll(sel)
@@ -322,7 +343,7 @@ export async function computeObservedDeltaWithCaptcha(
             focusDesc,
             ...(signals ? { signals } : {}),
           }
-        }, checkCaptcha),
+        }, { includeCaptcha: checkCaptcha, widgetSelectors: CAPTCHA_WIDGET_SELECTORS }),
         2_500,
         'computeObservedDelta',
         signal,
@@ -630,25 +651,7 @@ export async function findTargetByTextAndRole(
   try {
     return await raceWithTimeoutAndSignal(
       tab.page.evaluate(
-        ({ query, roleWanted, exactOnly, preferNear, maxDistance }) => {
-          const selector = [
-            'a[href]',
-            'button',
-            'input:not([type="hidden"])',
-            'textarea',
-            'select',
-            '[role="button"]',
-            '[role="link"]',
-            '[role="textbox"]',
-            '[role="searchbox"]',
-            '[role="combobox"]',
-            '[role="checkbox"]',
-            '[role="radio"]',
-            '[role="tab"]',
-            '[role="menuitem"]',
-            '[contenteditable="true"]',
-            '[onclick]',
-          ].join(',')
+        ({ query, roleWanted, exactOnly, preferNear, maxDistance, selector }) => {
 
           const cleanText = (str: string | null | undefined, max = 120): string => {
             if (!str) return ''
@@ -802,6 +805,7 @@ export async function findTargetByTextAndRole(
           exactOnly: opts.exactOnly === true,
           preferNear: opts.preferNear ?? null,
           maxDistance: opts.maxDistance ?? null,
+          selector: INTERACTIVE_DOM_SELECTOR,
         },
       ),
       3_000,
@@ -859,26 +863,7 @@ export async function capturePageSnapshot(
   // Launch read-only Shadow-DOM-piercing JS scan in parallel with CDP AXTree pass
   const domScanPromise = raceWithTimeoutAndSignal(
     tab.page.evaluate(
-      ({ limit, summaryCap, withCaptcha }) => {
-        const selector = [
-          'a[href]',
-          'button',
-          'input:not([type="hidden"])',
-          'textarea',
-          'select',
-          '[role="button"]',
-          '[role="link"]',
-          '[role="textbox"]',
-          '[role="searchbox"]',
-          '[role="combobox"]',
-          '[role="checkbox"]',
-          '[role="radio"]',
-          '[role="tab"]',
-          '[role="menuitem"]',
-          '[contenteditable="true"]',
-          '[onclick]',
-          '[tabindex]:not([tabindex="-1"])',
-        ].join(',')
+      ({ limit, summaryCap, withCaptcha, selector, widgetSelectors }) => {
 
         const isVisible = (el: Element): boolean => {
           const style = window.getComputedStyle(el)
@@ -1082,16 +1067,6 @@ export async function capturePageSnapshot(
             const src = frame.getAttribute('src') || ''
             if (src) visibleIframes.push(src)
           }
-          const widgetSelectors: Array<[string, string]> = [
-            ['cf-turnstile', '.cf-turnstile, [data-sitekey][class*="turnstile"], input[name="cf-turnstile-response"]'],
-            ['cf-challenge', '#challenge-form, #cf-challenge-running, .cf-browser-verification'],
-            ['g-recaptcha', '.g-recaptcha, [data-sitekey].g-recaptcha'],
-            ['h-captcha', '.h-captcha'],
-            ['geetest', '.geetest_holder, .geetest_panel, .geetest_widget, .geetest_popup_box'],
-            ['tcaptcha', '#tcaptcha_transform, #tcaptcha_iframe, .tcaptcha-transform'],
-            ['aliyun-nc', '#nc_1_wrapper, .nc-container, .aliyun-captcha'],
-            ['yidun', '.yidun_popup, .yidun_panel, .yidun_bgimg'],
-          ]
           const matchedWidgets: string[] = []
           for (const [id, sel] of widgetSelectors) {
             const nodes = document.querySelectorAll(sel)
@@ -1126,7 +1101,13 @@ export async function capturePageSnapshot(
           ...(captchaSignals ? { captchaSignals } : {}),
         }
       },
-      { limit: maxElements, summaryCap: maxSummaryChars, withCaptcha: includeCaptcha },
+      {
+        limit: maxElements,
+        summaryCap: maxSummaryChars,
+        withCaptcha: includeCaptcha,
+        selector: INTERACTIVE_DOM_SELECTOR,
+        widgetSelectors: CAPTCHA_WIDGET_SELECTORS,
+      },
     ),
     6_000,
     'capturePageSnapshot:domScan',

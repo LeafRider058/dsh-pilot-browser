@@ -1,6 +1,6 @@
 /** Shadow-DOM-piercing element inspector & screenshot capture with optional [eN] SoM annotation. */
 
-import { mkdirSync, statSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ElementBBox, PickedElementInfo } from '../shared/protocol.ts'
 import { raceWithTimeoutAndSignal } from './abort-utils.ts'
@@ -9,6 +9,47 @@ import { capturePageSnapshot } from './dom-snapshot.ts'
 import { defaultScreenshotsDir } from './settings-store.ts'
 
 let shotSeq = 0
+const SHOT_FILE_RE = /^shot-\d+-\d+\.(png|jpe?g|webp)$/i
+
+export function pruneOldScreenshots(
+  dir: string,
+  opts?: { readonly maxFiles?: number; readonly maxAgeMs?: number },
+): number {
+  const maxFiles = Math.max(1, opts?.maxFiles ?? 50)
+  const maxAgeMs = Math.max(0, opts?.maxAgeMs ?? 7 * 24 * 60 * 60 * 1000)
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return 0
+  }
+  const entries: Array<{ path: string; mtimeMs: number }> = []
+  for (const name of names) {
+    if (!SHOT_FILE_RE.test(name)) continue
+    const full = join(dir, name)
+    try {
+      const st = statSync(full)
+      if (st.isFile()) entries.push({ path: full, mtimeMs: st.mtimeMs })
+    } catch {
+      // ignore vanished files
+    }
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const now = Date.now()
+  let removed = 0
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]
+    if (i >= maxFiles || (maxAgeMs > 0 && now - entry.mtimeMs > maxAgeMs)) {
+      try {
+        unlinkSync(entry.path)
+        removed += 1
+      } catch {
+        // ignore deletion failure
+      }
+    }
+  }
+  return removed
+}
 
 export async function inspectElementAtPoint(
   tab: ManagedTab,
@@ -212,6 +253,12 @@ export async function captureTabScreenshot(
     bytes = statSync(outPath).size
   } catch {
     bytes = 0
+  }
+
+  try {
+    pruneOldScreenshots(dir)
+  } catch {
+    // ignore cleanup error
   }
 
   return {

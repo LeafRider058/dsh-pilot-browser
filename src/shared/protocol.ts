@@ -244,6 +244,8 @@ export type ClientMessage =
       readonly width?: number
       readonly height?: number
       readonly dpr?: number
+      readonly stageWidth?: number
+      readonly stageHeight?: number
       readonly initialUrl?: string
     }
   | { readonly type: 'navigate'; readonly url: string }
@@ -251,7 +253,14 @@ export type ClientMessage =
   | { readonly type: 'go_forward' }
   | { readonly type: 'reload' }
   | { readonly type: 'stop' }
-  | { readonly type: 'resize'; readonly width: number; readonly height: number; readonly dpr?: number }
+  | {
+      readonly type: 'resize'
+      readonly width: number
+      readonly height: number
+      readonly dpr?: number
+      readonly stageWidth?: number
+      readonly stageHeight?: number
+    }
   | { readonly type: 'visibility'; readonly visible: boolean }
   | { readonly type: 'frame_ack'; readonly seq: number }
   | {

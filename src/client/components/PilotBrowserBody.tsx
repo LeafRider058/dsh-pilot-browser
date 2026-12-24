@@ -118,7 +118,8 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const remoteVpRef = useRef<{ width: number; height: number }>({ width: 1366, height: 900 })
   const viewportModeRef = useRef<ViewportMode>(viewportMode)
   viewportModeRef.current = viewportMode
-  const lastSentVpRef = useRef<{ width: number; height: number; dpr: number } | null>(null)
+  const lastSentVpRef = useRef<{ width: number; height: number; dpr: number; stageWidth?: number; stageHeight?: number } | null>(null)
+  const canvasCtxRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null>(null)
   const composingRef = useRef(false)
   const lastComposedRef = useRef<{ text: string; at: number }>({ text: '', at: 0 })
   const lastMoveAtRef = useRef(0)
@@ -135,12 +136,22 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     const nextH = Math.round(rect.height)
     setContainerSize((prev) => (prev && prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }))
     const vp = computeRemoteViewport(rect.width, rect.height, window.devicePixelRatio || 1, viewportModeRef.current)
+    const stage = computeFittedStageSize(rect.width, rect.height, vp.width, vp.height)
     const prevSent = lastSentVpRef.current
-    if (!force && prevSent && prevSent.width === vp.width && prevSent.height === vp.height && prevSent.dpr === vp.dpr) {
+    if (
+      !force &&
+      prevSent &&
+      prevSent.width === vp.width &&
+      prevSent.height === vp.height &&
+      prevSent.dpr === vp.dpr &&
+      Math.abs((prevSent.stageWidth ?? 0) - stage.width) < 16 &&
+      Math.abs((prevSent.stageHeight ?? 0) - stage.height) < 16
+    ) {
       return
     }
-    lastSentVpRef.current = vp
-    wsRef.current?.resize(vp.width, vp.height, vp.dpr)
+    const payload = { width: vp.width, height: vp.height, dpr: vp.dpr, stageWidth: stage.width, stageHeight: stage.height }
+    lastSentVpRef.current = payload
+    wsRef.current?.resize(vp.width, vp.height, vp.dpr, stage.width, stage.height)
   }
 
   useEffect(() => {
@@ -163,8 +174,17 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           window.devicePixelRatio || 1,
           viewportModeRef.current,
         )
-        lastSentVpRef.current = vp
-        return vp
+        const stage = rect && rect.width >= 50 && rect.height >= 50
+          ? computeFittedStageSize(rect.width, rect.height, vp.width, vp.height)
+          : undefined
+        const payload = {
+          width: vp.width,
+          height: vp.height,
+          dpr: vp.dpr,
+          ...(stage ? { stageWidth: stage.width, stageHeight: stage.height } : {}),
+        }
+        lastSentVpRef.current = payload
+        return payload
       },
       getInitialUrl: () => initialUrlRef.current,
       onConnectedChange: (connected, detail) => {
@@ -314,10 +334,18 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           canvas.width = bitmap.width
           canvas.height = bitmap.height
         }
-        const ctx = canvas.getContext('2d')
+        let ctx = canvasCtxRef.current?.canvas === canvas ? canvasCtxRef.current.ctx : null
+        if (!ctx) {
+          ctx =
+            canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+            canvas.getContext('2d')
+          if (ctx) {
+            ctx.imageSmoothingEnabled = true
+            ctx.imageSmoothingQuality = 'high'
+            canvasCtxRef.current = { canvas, ctx }
+          }
+        }
         if (ctx) {
-          ctx.imageSmoothingEnabled = true
-          ctx.imageSmoothingQuality = 'high'
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
         }
         bitmap.close()

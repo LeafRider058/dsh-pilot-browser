@@ -335,11 +335,18 @@ export function apply(ctx: HostContextLike): void {
       })
     }
 
+    const replayCachedFrame = (sock: WebSocket, tab: ManagedTab): void => {
+      if (sock.readyState !== WebSocket.OPEN) return
+      const cached = tab.screencast.getLastEncodedFrame()
+      if (cached) sock.send(cached, { binary: true })
+    }
+
     const rebindToActiveTab = (tab: ManagedTab): void => {
       if (boundTab?.key === tab.key) return
       registerSessionViewer(tab.sessionId)
       bindToTab(tab)
       sendAttached(tab.sessionId, tab)
+      replayCachedFrame(ws, tab)
       void syncTabVisibility(tab).then(() => {
         void tab.screencast.captureSnapshotFrame()
       })
@@ -403,6 +410,8 @@ export function apply(ctx: HostContextLike): void {
                 width: msg.width,
                 height: msg.height,
                 dpr: msg.dpr,
+                stageWidth: msg.stageWidth,
+                stageHeight: msg.stageHeight,
               },
               isTabOccupied: (tabKey) => {
                 const viewers = activeTabViewers.get(tabKey)
@@ -423,6 +432,7 @@ export function apply(ctx: HostContextLike): void {
               followEntry = { sessionId: msg.sessionId, entry }
             }
             sendAttached(msg.sessionId, tab)
+            replayCachedFrame(ws, tab)
             await syncTabVisibility(tab)
             const targetUrl = msg.initialUrl || (!tab.navState.url ? settingsStore.get().homepage : '')
             if (!adopted && targetUrl && !tab.navState.url) {
@@ -453,10 +463,11 @@ export function apply(ctx: HostContextLike): void {
               await manager.stop(tab)
               break
             case 'resize':
-              await manager.resize(tab, msg.width, msg.height, msg.dpr)
+              await manager.resize(tab, msg.width, msg.height, msg.dpr, msg.stageWidth, msg.stageHeight)
               break
             case 'visibility':
               viewerVisibility.set(ws, msg.visible)
+              if (msg.visible) replayCachedFrame(ws, tab)
               await syncTabVisibility(tab)
               break
             case 'frame_ack':
