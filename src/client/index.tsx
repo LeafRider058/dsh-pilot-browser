@@ -41,78 +41,163 @@ export interface ClientContextLike {
   effect(fn: () => (() => void) | void, label?: string): () => void
 }
 
+const GLOBAL_DISPOSE_KEY = '__dsh_pilot_browser_client_dispose__'
+
+function readGlobalDispose(): (() => void) | undefined {
+  const g = globalThis as Record<string, unknown>
+  return typeof g[GLOBAL_DISPOSE_KEY] === 'function' ? (g[GLOBAL_DISPOSE_KEY] as () => void) : undefined
+}
+
+function writeGlobalDispose(fn: (() => void) | undefined): void {
+  const g = globalThis as Record<string, unknown>
+  if (fn) g[GLOBAL_DISPOSE_KEY] = fn
+  else delete g[GLOBAL_DISPOSE_KEY]
+}
+
 function PilotBrowserSettingsIcon({ size = 16 }: { readonly size?: number }) {
   return <PilotBrowserIcon size={size} />
 }
 
 export function apply(ctx: ClientContextLike): void {
   ctx.effect(() => {
-    const disposeTabType = ctx.sidebarRightTabs.register({
-      id: PLUGIN_ID,
-      kind: TAB_KIND,
-      multiple: true,
-      keepMounted: true,
-      priority: 'extension',
-      title: () => 'Pilot Browser',
-      guide: [
-        {
-          id: 'new',
-          order: 25,
-          title: () => 'Pilot Browser',
-          description: () => 'AI 交互式侧边浏览器',
-          icon: PilotBrowserIcon,
-        },
-      ],
-    })
+    // Clean up any previous client mount first (prevents duplicate registration on plugin hot-sync)
+    const prevDispose = readGlobalDispose()
+    if (prevDispose) {
+      writeGlobalDispose(undefined)
+      try {
+        prevDispose()
+      } catch {
+        // ignore stale disposer errors
+      }
+    }
 
-    const disposeBody = ctx.slots.inject('sidebar.right.pane.tab', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.right.pane.tab',
-          key: PLUGIN_ID,
-          inject: (sessionId: string): Pick<PilotBrowserBodyProps, 'sessionId'> => ({ sessionId }),
-        },
-        PilotBrowserBody as unknown as (props: PilotBrowserBodyProps) => unknown,
-      ),
-    )
-
-    const disposeTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.right.pane.tab.title',
-          key: PLUGIN_ID,
-        },
-        PilotBrowserTitle as unknown as (props: PilotBrowserTitleProps) => unknown,
-      ),
-    )
-
-    // Register dedicated section in DSH Settings panel (and its navigation icon)
-    const disposeSettings = ctx.slots.inject('settings.section', () =>
-      ctx.slots.register(
-        {
-          name: 'settings.section',
-          id: 'pilot-browser',
-          order: 45,
-          label: () => 'Pilot Browser',
-        },
-        PilotBrowserSettingsSection as unknown as () => unknown,
-      ),
-    )
-
-    const disposeSettingsIcon = ctx.slots.inject('settings.section.icon', () =>
-      ctx.slots.register(
-        {
-          name: 'settings.section.icon',
-          id: 'pilot-browser',
-          order: 0,
-        },
-        PilotBrowserSettingsIcon as unknown as (props: { readonly size?: number }) => unknown,
-      ),
-    )
-
-    // Auto-reveal right sidebar once per conversation on first AI browser page open
+    const disposers: Array<() => void> = []
+    let disposed = false
     let disposeReveal: (() => void) | undefined
-    if (typeof WebSocket !== 'undefined' && ctx.sidebarRight?.openTab) {
+
+    const cleanup = (): void => {
+      if (disposed) return
+      disposed = true
+      if (readGlobalDispose() === cleanup) {
+        writeGlobalDispose(undefined)
+      }
+      try {
+        disposeReveal?.()
+      } catch {
+        // ignore reveal cleanup errors
+      }
+      disposeReveal = undefined
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try {
+          disposers[i]()
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      disposers.length = 0
+    }
+
+    const safeMount = (fn: () => (() => void) | void, ignoreAlreadyRegistered = false): void => {
+      try {
+        const d = fn()
+        if (typeof d === 'function') disposers.push(d)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (ignoreAlreadyRegistered && /already registered/i.test(msg)) {
+          return
+        }
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(`[dsh-pilot-browser] client mount warning: ${msg}`)
+        }
+      }
+    }
+
+    try {
+      safeMount(
+        () =>
+          ctx.sidebarRightTabs.register({
+            id: PLUGIN_ID,
+            kind: TAB_KIND,
+            multiple: true,
+            keepMounted: true,
+            priority: 'extension',
+            title: () => 'Pilot Browser',
+            guide: [
+              {
+                id: 'new',
+                order: 25,
+                title: () => 'Pilot Browser',
+                description: () => 'AI 交互式侧边浏览器',
+                icon: PilotBrowserIcon,
+              },
+            ],
+          }),
+        true,
+      )
+
+      safeMount(
+        () =>
+          ctx.slots.inject('sidebar.right.pane.tab', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab',
+                key: PLUGIN_ID,
+                inject: (sessionId: string): Pick<PilotBrowserBodyProps, 'sessionId'> => ({ sessionId }),
+              },
+              PilotBrowserBody as unknown as (props: PilotBrowserBodyProps) => unknown,
+            ),
+          ),
+        true,
+      )
+
+      safeMount(
+        () =>
+          ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab.title',
+                key: PLUGIN_ID,
+              },
+              PilotBrowserTitle as unknown as (props: PilotBrowserTitleProps) => unknown,
+            ),
+          ),
+        true,
+      )
+
+      // Register dedicated section in DSH Settings panel (and its navigation icon)
+      safeMount(
+        () =>
+          ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: 'pilot-browser',
+                order: 45,
+                label: () => 'Pilot Browser',
+              },
+              PilotBrowserSettingsSection as unknown as () => unknown,
+            ),
+          ),
+        true,
+      )
+
+      safeMount(
+        () =>
+          ctx.slots.inject('settings.section.icon', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section.icon',
+                id: 'pilot-browser',
+                order: 0,
+              },
+              PilotBrowserSettingsIcon as unknown as (props: { readonly size?: number }) => unknown,
+            ),
+          ),
+        true,
+      )
+
+      // Auto-reveal right sidebar once per conversation on first AI browser page open
+      if (typeof WebSocket !== 'undefined' && ctx.sidebarRight?.openTab) {
       let ws: WebSocket | null = null
       let closed = false
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -221,13 +306,11 @@ export function apply(ctx: ClientContextLike): void {
       }
     }
 
-    return () => {
-      disposeReveal?.()
-      disposeSettingsIcon()
-      disposeSettings()
-      disposeTitle()
-      disposeBody()
-      disposeTabType()
+      writeGlobalDispose(cleanup)
+      return cleanup
+    } catch (err) {
+      cleanup()
+      throw err
     }
   }, 'dsh-pilot-browser: client')
 }
