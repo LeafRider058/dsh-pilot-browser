@@ -9,6 +9,16 @@
 
 ---
 
+## 界面预览
+
+![Pilot Browser 侧边栏与实时虚拟鼠标 HUD](assets/screenshot-1-sidebar-hud.png)
+
+| 17 个 AI 工具与增量快照提速 | 多 Profile、单标签休眠与设置面板 |
+| :---: | :---: |
+| ![17 个 AI 工具与增量快照提速](assets/screenshot-2-ai-tools.png) | ![多 Profile、单标签休眠与设置面板](assets/screenshot-3-settings-profiles.png) |
+
+---
+
 ## 核心特性
 
 - **任意网页无限制打开**：基于真实 Chromium 内核（CDP Screencast 实时串流 + Canvas 交互画布），彻底摆脱内置 `<iframe>` 受 `X-Frame-Options` / `CSP frame-ancestors` 拦截的限制，GitHub、Google、Bilibili、知乎及各类本地站点均可流畅嵌入右侧边栏。
