@@ -142,6 +142,44 @@ export function isRedirectTrampolineUrl(rawUrl: string): boolean {
   return false
 }
 
+const BLOCKED_AD_TRACKER_DOMAINS = [
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'google-analytics.com',
+  'googletagmanager.com',
+  'adservice.google.com',
+  'hm.baidu.com',
+  'pos.baidu.com',
+  'cpro.baidustatic.com',
+  'cnzz.com',
+  'umeng.com',
+  'taboola.com',
+  'outbrain.com',
+  'hotjar.com',
+  'mixpanel.com',
+  'segment.io',
+  'ads-twitter.com',
+  'criteo.com',
+  'adnxs.com',
+]
+
+/** Return `true` when `rawUrl` matches a known ad/tracker host or subdomain. */
+export function isBlockedTrackerOrAdUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    for (const domain of BLOCKED_AD_TRACKER_DOMAINS) {
+      if (host === domain || host.endsWith(`.${domain}`)) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 /** Return `true` when `rawUrl` points to a loopback or local-network host. */
 export function isLoopbackHttpUrl(rawUrl: string): boolean {
   try {

@@ -1,6 +1,6 @@
 /** Helpers for formatting picked elements & screenshots and inserting them into DSH chat composer. */
 
-import type { PickedElementInfo } from '../shared/protocol.ts'
+import type { DiagnosticsSummary, PickedElementInfo } from '../shared/protocol.ts'
 
 export function formatPickedElementForChat(
   el: PickedElementInfo,
@@ -42,6 +42,31 @@ export function formatScreenshotForChat(info: {
     `路径: ${info.screenshotPath}`,
     '',
   ].join('\n')
+}
+
+export function formatDiagnosticsForChat(summary: DiagnosticsSummary, url: string): string {
+  const lines: string[] = [
+    '[PILOT-BROWSER DIAGNOSTICS]',
+    `URL: ${url}`,
+    `错误总数: ${summary.errorCount}`,
+  ]
+  if (summary.consoleErrors.length > 0) {
+    lines.push('控制台报错:')
+    for (const c of summary.consoleErrors.slice(-10)) {
+      lines.push(`- [${c.level}] ${c.text.slice(0, 300)}`)
+    }
+  }
+  if (summary.networkErrors.length > 0) {
+    lines.push('网络/接口失败:')
+    for (const n of summary.networkErrors.slice(-10)) {
+      lines.push(`- ${n.method} ${n.url} -> ${n.error ? `ERROR(${n.error})` : n.status}`)
+      if (n.responseBody) {
+        lines.push(`  body: ${n.responseBody.replace(/\s+/g, ' ').slice(0, 400)}`)
+      }
+    }
+  }
+  lines.push('请结合以上报错信息排查问题原因。', '')
+  return lines.join('\n')
 }
 
 export async function insertIntoChatComposer(

@@ -5,6 +5,8 @@ import {
   type ActionLogEntry,
   type BrowserDetectResult,
   type BrowserInstallState,
+  type DiagnosticsSummary,
+  type DownloadItemSummary,
   type HudState,
   type PendingDialogInfo,
   type PilotBrowserSettings,
@@ -19,6 +21,9 @@ export interface ClientTabSnapshot {
   readonly tabs: readonly TabSummary[]
   readonly activeTabId: string | null
   readonly dialog: PendingDialogInfo | null
+  readonly errorCount: number
+  readonly diagnostics: DiagnosticsSummary | null
+  readonly downloads: readonly DownloadItemSummary[]
   readonly connected: boolean
   readonly browser?: BrowserDetectResult
   readonly installState?: BrowserInstallState
@@ -43,6 +48,9 @@ const DEFAULT_SNAPSHOT: ClientTabSnapshot = {
   tabs: [],
   activeTabId: null,
   dialog: null,
+  errorCount: 0,
+  diagnostics: null,
+  downloads: [],
   connected: false,
   settings: DEFAULT_PILOT_SETTINGS,
 }

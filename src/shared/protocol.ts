@@ -10,11 +10,13 @@ export const COOKIES_PATH = '/api/dsh-pilot-browser/cookies'
 export const BOOKMARKS_PATH = '/api/dsh-pilot-browser/bookmarks'
 export const HISTORY_PATH = '/api/dsh-pilot-browser/history'
 export const DOCTOR_PATH = '/api/dsh-pilot-browser/doctor'
+export const PROFILES_PATH = '/api/dsh-pilot-browser/profiles'
 
 export type SearchEngineId = 'bing' | 'google' | 'baidu' | 'duckduckgo'
 export type ViewportMode = 'desktop' | 'responsive' | 'mobile' | 'tablet'
 export type ProfileMode = 'shared' | 'session' | 'ephemeral'
 export type ScreencastFormat = 'webp' | 'jpeg'
+export type ScreenshotFormat = 'jpeg' | 'png'
 export type ActionSpeedMode = 'fast' | 'smooth'
 
 export interface PilotBrowserSettings {
@@ -22,7 +24,9 @@ export interface PilotBrowserSettings {
   readonly searchEngine: SearchEngineId
   readonly viewportMode: ViewportMode
   readonly profileMode: ProfileMode
+  readonly profileName: string
   readonly screencastFormat: ScreencastFormat
+  readonly screenshotFormat: ScreenshotFormat
   readonly actionSpeed: ActionSpeedMode
   readonly executablePath: string
   readonly proxyServer: string
@@ -30,6 +34,8 @@ export interface PilotBrowserSettings {
   readonly headless: boolean
   readonly cdpEndpoint: string
   readonly idleSleepMinutes: number
+  readonly blockAds: boolean
+  readonly prewarmBrowser: boolean
   readonly subagentInheritance: boolean
   readonly showVirtualCursor: boolean
   readonly showStatusHud: boolean
@@ -42,7 +48,9 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   searchEngine: 'bing',
   viewportMode: 'desktop',
   profileMode: 'shared',
+  profileName: 'default',
   screencastFormat: 'webp',
+  screenshotFormat: 'jpeg',
   actionSpeed: 'fast',
   executablePath: '',
   proxyServer: '',
@@ -50,6 +58,8 @@ export const DEFAULT_PILOT_SETTINGS: PilotBrowserSettings = {
   headless: true,
   cdpEndpoint: '',
   idleSleepMinutes: 15,
+  blockAds: false,
+  prewarmBrowser: false,
   subagentInheritance: true,
   showVirtualCursor: true,
   showStatusHud: true,
@@ -116,6 +126,37 @@ export interface TabSummary {
   readonly loading: boolean
   readonly active: boolean
   readonly aiBusy: boolean
+  readonly sleeping?: boolean
+}
+
+export interface DownloadItemSummary {
+  readonly id: string
+  readonly filename: string
+  readonly path: string
+  readonly url: string
+  readonly status: 'completed' | 'failed'
+  readonly bytes: number
+  readonly ts: number
+}
+
+export interface DiagnosticsSummary {
+  readonly errorCount: number
+  readonly consoleErrors: readonly { readonly level: string; readonly text: string; readonly ts: number }[]
+  readonly networkErrors: readonly {
+    readonly url: string
+    readonly method: string
+    readonly status?: number
+    readonly error?: string
+    readonly responseBody?: string
+    readonly ts: number
+  }[]
+}
+
+export interface DroppedFilePayload {
+  readonly name: string
+  readonly mimeType?: string
+  readonly base64?: string
+  readonly localPath?: string
 }
 
 export type DialogKind = 'alert' | 'confirm' | 'prompt' | 'beforeunload'
@@ -299,6 +340,11 @@ export type ClientMessage =
   | { readonly type: 'find_in_page'; readonly query: string; readonly direction?: 'next' | 'prev' }
   | { readonly type: 'find_clear' }
   | { readonly type: 'context_menu_query'; readonly x: number; readonly y: number }
+  | { readonly type: 'get_diagnostics' }
+  | { readonly type: 'clear_diagnostics' }
+  | { readonly type: 'get_downloads' }
+  | { readonly type: 'open_download_dir'; readonly path?: string }
+  | { readonly type: 'drop_files'; readonly x: number; readonly y: number; readonly files: readonly DroppedFilePayload[] }
 
 export type HostMessage =
   | {
@@ -314,6 +360,8 @@ export type HostMessage =
       readonly tabs?: readonly TabSummary[]
       readonly activeTabId?: string | null
       readonly dialog?: PendingDialogInfo | null
+      readonly errorCount?: number
+      readonly downloads?: readonly DownloadItemSummary[]
     }
   | { readonly type: 'nav_state'; readonly navState: TabNavState }
   | { readonly type: 'hud_state'; readonly hud: HudState }
@@ -341,6 +389,9 @@ export type HostMessage =
   | { readonly type: 'reveal_tab'; readonly sessionId: string; readonly tabId: string; readonly url?: string; readonly revealSeq?: number }
   | { readonly type: 'browser_install_state'; readonly install: BrowserInstallState; readonly browser?: BrowserDetectResult }
   | { readonly type: 'settings_updated'; readonly settings: PilotBrowserSettings }
+  | { readonly type: 'diagnostics_state'; readonly summary: DiagnosticsSummary }
+  | { readonly type: 'downloads_state'; readonly downloads: readonly DownloadItemSummary[] }
+  | { readonly type: 'error_count'; readonly count: number }
   | { readonly type: 'error'; readonly code: string; readonly message: string }
 
 /**

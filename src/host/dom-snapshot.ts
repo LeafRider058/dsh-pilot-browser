@@ -532,8 +532,8 @@ export async function waitForSpaContentIfEmpty(
   if (tab.page.isClosed() || tab.pendingDialog) return false
   const maxWaitMs = Math.max(100, Math.min(2_000, opts?.maxWaitMs ?? 650))
   const quietMs = Math.max(40, Math.min(400, opts?.quietMs ?? 120))
-  try {
-    return await raceWithTimeoutAndSignal(
+  const runProbe = async (): Promise<boolean> =>
+    raceWithTimeoutAndSignal(
       tab.page.evaluate(
         ({ maxWaitMs: limit, quietMs: quiet }) =>
           new Promise<boolean>((resolve) => {
@@ -580,9 +580,28 @@ export async function waitForSpaContentIfEmpty(
       'waitForSpaContentIfEmpty',
       opts?.signal,
     )
+  try {
+    await raceWithTimeoutAndSignal(
+      tab.page.waitForLoadState('domcontentloaded', { timeout: 1_500 }).catch(() => undefined),
+      1_600,
+      'waitForSpaContentIfEmpty:dcl',
+      opts?.signal,
+    )
+    return await runProbe()
   } catch (err) {
     if (opts?.signal?.aborted) throw err
-    return false
+    try {
+      await raceWithTimeoutAndSignal(
+        tab.page.waitForLoadState('domcontentloaded', { timeout: 1_000 }).catch(() => undefined),
+        1_100,
+        'waitForSpaContentIfEmpty:dclRetry',
+        opts?.signal,
+      )
+      return await runProbe()
+    } catch (retryErr) {
+      if (opts?.signal?.aborted) throw retryErr
+      return false
+    }
   }
 }
 
@@ -1117,6 +1136,8 @@ export async function capturePageSnapshot(
   void domScanPromise.catch(() => undefined)
 
   // 1. Primary pass: CDP Accessibility Tree (zero DOM mutation, supports OOPIF child frames)
+  // Wait for parallel domScan first so main-frame candidates can reuse domScan geometry and skip DOM.getBoxModel RPCs.
+  let domScan: Awaited<typeof domScanPromise> | null = null
   const axDeadline = Date.now() + 8_000
   try {
     if (!tab.cdpDomainsEnabled) {
@@ -1191,10 +1212,39 @@ export async function capturePageSnapshot(
       }
     }
 
+    domScan = await domScanPromise
+    const domByRoleName = new Map<string, Array<(typeof domScan.elements)[number] & { backendNodeId?: number }>>()
+    for (const el of domScan.elements) {
+      const k = `${el.role.toLowerCase()}|${el.name.toLowerCase()}`
+      const bucket = domByRoleName.get(k)
+      if (bucket) bucket.push(el)
+      else domByRoleName.set(k, [el])
+    }
+
+    const needBoxModel: typeof candidates = []
+    for (const c of candidates) {
+      if (c.frameIndex === 0) {
+        const axName = cleanLabel(c.node.name?.value).toLowerCase()
+        const k = `${c.role}|${axName}`
+        const bucket = domByRoleName.get(k)
+        const match = bucket?.find((d) => !d.backendNodeId)
+        if (match) {
+          match.backendNodeId = c.backendNodeId
+          continue
+        }
+        // Only fall back to DOM.getBoxModel for main-frame nodes that domScan might have missed (capped)
+        if (axName && needBoxModel.length < 24) {
+          needBoxModel.push(c)
+        }
+        continue
+      }
+      needBoxModel.push(c)
+    }
+
     const BBOX_CONCURRENCY = 16
-    for (let start = 0; start < candidates.length; start += BBOX_CONCURRENCY) {
+    for (let start = 0; start < needBoxModel.length; start += BBOX_CONCURRENCY) {
       if (collected.length >= maxElements || Date.now() > axDeadline) break
-      const chunk = candidates.slice(start, start + BBOX_CONCURRENCY)
+      const chunk = needBoxModel.slice(start, start + BBOX_CONCURRENCY)
       const bboxes = await Promise.all(
         chunk.map((c) => getBBoxByBackendNodeId(tab, c.backendNodeId, options?.signal, c.frameIndex > 0)),
       )
@@ -1252,39 +1302,44 @@ export async function capturePageSnapshot(
     // Proceed cleanly with read-only Shadow DOM JS scan result
   }
 
-  const domScan = await domScanPromise
-  tab.lastScroll = { x: domScan.scroll.x, y: domScan.scroll.y }
-  if (domScan.title) tab.navState = { ...tab.navState, title: domScan.title }
-  const captcha = domScan.captchaSignals ? classifyInterstitialSignals(domScan.captchaSignals) : undefined
+  const resolvedDomScan = domScan ?? await domScanPromise
+  tab.lastScroll = { x: resolvedDomScan.scroll.x, y: resolvedDomScan.scroll.y }
+  if (resolvedDomScan.title) tab.navState = { ...tab.navState, title: resolvedDomScan.title }
+  const captcha = resolvedDomScan.captchaSignals ? classifyInterstitialSignals(resolvedDomScan.captchaSignals) : undefined
 
-  // Merge Shadow DOM / same-origin iframe supplement deduplicating against AX nodes
-  for (const el of domScan.elements) {
-    if (collected.length >= maxElements) break
-    const isDup = collected.some(
-      (existing) =>
-        Math.abs(existing.cx - el.cx) <= 6 &&
-        Math.abs(existing.cy - el.cy) <= 6,
-    )
-    if (isDup) continue
-    collected.push({
+  // Prefer main-frame domScan elements (preserving visual DOM order) + OOPIF / unmatched AX nodes
+  const merged: Array<Omit<SnapshotRefTarget, 'ref'>> = []
+  for (const el of resolvedDomScan.elements) {
+    if (merged.length >= maxElements) break
+    merged.push({
       ...el,
       snapshotRev: rev,
     })
   }
+  for (const axEl of collected) {
+    if (merged.length >= maxElements) break
+    const isDup = merged.some(
+      (existing) =>
+        Math.abs(existing.cx - axEl.cx) <= 6 &&
+        Math.abs(existing.cy - axEl.cy) <= 6,
+    )
+    if (isDup) continue
+    merged.push(axEl)
+  }
 
-  const filtered = mode === 'viewport' ? collected.filter((el) => !el.offscreen) : collected
+  const filtered = mode === 'viewport' ? merged.filter((el) => !el.offscreen) : merged
 
   if (mode === 'diff' && tab.lastSnapshot) {
     const diffRes = buildSnapshotDiff(
       tab.lastSnapshot,
       filtered,
-      domScan.url,
-      domScan.title,
+      resolvedDomScan.url,
+      resolvedDomScan.title,
       rev,
-      domScan.summary,
+      resolvedDomScan.summary,
       tab.nextRefId,
       tab.viewport,
-      domScan.scroll,
+      resolvedDomScan.scroll,
     )
     if (diffRes.useDiff) {
       tab.refMap.clear()
@@ -1293,22 +1348,22 @@ export async function capturePageSnapshot(
       }
       tab.nextRefId = diffRes.nextRefId
       tab.lastSnapshot = {
-        url: domScan.url,
-        title: domScan.title,
+        url: resolvedDomScan.url,
+        title: resolvedDomScan.title,
         snapshotRev: rev,
         elements: diffRes.elements,
-        summary: domScan.summary,
+        summary: resolvedDomScan.summary,
       }
       return {
-        url: domScan.url,
-        title: domScan.title,
+        url: resolvedDomScan.url,
+        title: resolvedDomScan.title,
         snapshotRev: rev,
         mode,
         isDiff: true,
         viewport: { width: tab.viewport.width, height: tab.viewport.height },
-        scroll: domScan.scroll,
+        scroll: resolvedDomScan.scroll,
         elements: diffRes.elements,
-        summary: domScan.summary,
+        summary: resolvedDomScan.summary,
         formattedText: diffRes.formattedText,
         ...(captcha ? { captcha } : {}),
       }
@@ -1326,17 +1381,17 @@ export async function capturePageSnapshot(
   }
   tab.nextRefId = elements.length + 1
   tab.lastSnapshot = {
-    url: domScan.url,
-    title: domScan.title,
+    url: resolvedDomScan.url,
+    title: resolvedDomScan.title,
     snapshotRev: rev,
     elements,
-    summary: domScan.summary,
+    summary: resolvedDomScan.summary,
   }
 
   const lines: string[] = [
-    `Page: ${domScan.title || '(untitled)'}`,
-    `URL: ${domScan.url}`,
-    `SnapshotRev: #${rev} | Viewport: ${tab.viewport.width}x${tab.viewport.height} | Scroll: (${domScan.scroll.x}, ${domScan.scroll.y}) / max (${domScan.scroll.maxX}, ${domScan.scroll.maxY})`,
+    `Page: ${resolvedDomScan.title || '(untitled)'}`,
+    `URL: ${resolvedDomScan.url}`,
+    `SnapshotRev: #${rev} | Viewport: ${tab.viewport.width}x${tab.viewport.height} | Scroll: (${resolvedDomScan.scroll.x}, ${resolvedDomScan.scroll.y}) / max (${resolvedDomScan.scroll.maxX}, ${resolvedDomScan.scroll.maxY})`,
     '',
     `Interactive Elements (${elements.length}${mode === 'viewport' ? ', viewport only' : ''}):`,
   ]
@@ -1345,20 +1400,20 @@ export async function capturePageSnapshot(
     lines.push(formatElementLine(el))
   }
 
-  if (domScan.summary) {
-    lines.push('', 'Page Text Summary:', domScan.summary)
+  if (resolvedDomScan.summary) {
+    lines.push('', 'Page Text Summary:', resolvedDomScan.summary)
   }
 
   return {
-    url: domScan.url,
-    title: domScan.title,
+    url: resolvedDomScan.url,
+    title: resolvedDomScan.title,
     snapshotRev: rev,
     mode,
     isDiff: false,
     viewport: { width: tab.viewport.width, height: tab.viewport.height },
-    scroll: domScan.scroll,
+    scroll: resolvedDomScan.scroll,
     elements,
-    summary: domScan.summary,
+    summary: resolvedDomScan.summary,
     formattedText: lines.join('\n'),
     ...(captcha ? { captcha } : {}),
   }

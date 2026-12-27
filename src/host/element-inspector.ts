@@ -159,12 +159,14 @@ export async function captureTabScreenshot(
     readonly clip?: ElementBBox
     readonly annotate?: boolean
     readonly format?: 'png' | 'jpeg'
+    readonly quality?: number
     readonly signal?: AbortSignal
   },
 ): Promise<{ readonly path: string; readonly width: number; readonly height: number; readonly bytes: number; readonly annotated: boolean }> {
   const dir = defaultScreenshotsDir()
   mkdirSync(dir, { recursive: true })
-  const format = opts?.format === 'jpeg' ? 'jpeg' : 'png'
+  const format = opts?.format === 'png' ? 'png' : 'jpeg'
+  const quality = Math.max(40, Math.min(95, Math.round(opts?.quality ?? 84)))
   shotSeq += 1
   const outPath = join(dir, `shot-${Date.now()}-${shotSeq}.${format}`)
 
@@ -228,7 +230,7 @@ export async function captureTabScreenshot(
         path: outPath,
         type: format,
         timeout: 10_000,
-        ...(format === 'jpeg' ? { quality: 85 } : {}),
+        ...(format === 'jpeg' ? { quality } : {}),
         ...(opts?.fullPage ? { fullPage: true } : {}),
         ...(clipRect ? { clip: clipRect } : {}),
       }),

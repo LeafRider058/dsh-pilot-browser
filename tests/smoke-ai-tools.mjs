@@ -531,10 +531,11 @@ try {
   assert.ok(existsSync(shotRes.path), 'expected annotated screenshot saved')
   const overlayLeft = await tools.get('pilot_browser_eval').execute({ expression: 'Boolean(document.getElementById("__dpb_som_overlay__"))' }, v3Exec)
   assert.equal(JSON.parse(overlayLeft.resultJson), false, 'SoM overlay must be removed after screenshot')
-  // Diagnostics captures console error & 404 fetch
-  const diagRes = await tools.get('pilot_browser_diagnostics').execute({ onlyErrors: true }, v3Exec)
+  // Diagnostics captures console error & 404 fetch (with response body)
+  const diagRes = await tools.get('pilot_browser_diagnostics').execute({ onlyErrors: true, includeResponseBodies: true }, v3Exec)
   assert.ok(diagRes.consoleCount >= 1, 'expected console error captured')
   assert.ok(diagRes.networkCount >= 1, 'expected 404 network error captured')
+  assert.match(diagRes.report, /body:\s*Not found/i, `expected 404 response body in diagnostics report:\n${diagRes.report}`)
   // interact select_option & upload & download_list
   const selectMatch = /\[(e\d+)\]\s+combobox/.exec(v3Snap.formattedText)
   assert.ok(selectMatch, 'expected <select> combobox in snapshot')

@@ -1,6 +1,9 @@
 /** DSH Host Plugin entry for dsh-pilot-browser. */
 
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { resolve as resolvePath } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
@@ -9,6 +12,7 @@ import {
   DOCTOR_PATH,
   HISTORY_PATH,
   INSTALL_BROWSER_PATH,
+  PROFILES_PATH,
   SETTINGS_PATH,
   STATUS_PATH,
   WS_PATH,
@@ -36,7 +40,7 @@ import {
   queryContextMenuTarget,
 } from './page-interactions.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, type ToolRegistryLike } from './pilot-tools.ts'
-import { SettingsStore } from './settings-store.ts'
+import { defaultDownloadsDir, SettingsStore } from './settings-store.ts'
 import { loadPilotBrowserSkill } from './skill-loader.ts'
 
 declare const __DPB_VERSION__: string | undefined
@@ -315,6 +319,12 @@ export function apply(ctx: HostContextLike): void {
         onDialogState: (dialog) => {
           sendJson(ws, { type: 'dialog_state', dialog })
         },
+        onErrorCount: (count) => {
+          sendJson(ws, { type: 'error_count', count })
+        },
+        onDownloads: (downloads) => {
+          sendJson(ws, { type: 'downloads_state', downloads })
+        },
       })
     }
 
@@ -332,6 +342,8 @@ export function apply(ctx: HostContextLike): void {
         tabs: manager.listTabSummaries(sessionId),
         activeTabId: manager.getActiveTab(sessionId)?.tabId ?? tab.tabId,
         dialog: tab.pendingDialog?.info ?? null,
+        errorCount: tab.diagnostics.getErrorCount(),
+        downloads: manager.toDownloadSummaries(tab),
       })
     }
 
@@ -506,7 +518,7 @@ export function apply(ctx: HostContextLike): void {
               break
             }
             case 'switch_tab': {
-              const next = manager.setActiveTab(tab.sessionId, msg.tabId)
+              const next = await manager.wakeOrSwitchTab(tab.sessionId, msg.tabId)
               if (next) rebindToActiveTab(next)
               break
             }
@@ -586,6 +598,47 @@ export function apply(ctx: HostContextLike): void {
               manager.touchTab(tab)
               const info = await queryContextMenuTarget(tab, msg.x, msg.y)
               sendJson(ws, { type: 'context_menu_info', info })
+              break
+            }
+            case 'get_diagnostics': {
+              sendJson(ws, { type: 'diagnostics_state', summary: tab.diagnostics.getErrorSummary(20) })
+              break
+            }
+            case 'clear_diagnostics': {
+              tab.diagnostics.getSnapshot({ clear: true })
+              sendJson(ws, { type: 'diagnostics_state', summary: tab.diagnostics.getErrorSummary(20) })
+              sendJson(ws, { type: 'error_count', count: 0 })
+              break
+            }
+            case 'get_downloads': {
+              sendJson(ws, { type: 'downloads_state', downloads: manager.toDownloadSummaries(tab) })
+              break
+            }
+            case 'open_download_dir': {
+              const dlDir = resolvePath(defaultDownloadsDir())
+              mkdirSync(dlDir, { recursive: true })
+              const target = msg.path ? resolvePath(msg.path) : dlDir
+              const safeTarget = target.startsWith(dlDir) && existsSync(target) ? target : dlDir
+              const cmd = process.platform === 'win32'
+                ? 'explorer.exe'
+                : process.platform === 'darwin'
+                  ? 'open'
+                  : 'xdg-open'
+              const args = process.platform === 'win32' && safeTarget !== dlDir
+                ? [`/select,${safeTarget}`]
+                : process.platform === 'darwin' && safeTarget !== dlDir
+                  ? ['-R', safeTarget]
+                  : [dlDir]
+              try {
+                const child = spawn(cmd, args, { detached: true, stdio: 'ignore' })
+                child.unref()
+              } catch {
+                // ignore launcher errors
+              }
+              break
+            }
+            case 'drop_files': {
+              await manager.dropFilesAtPoint(tab, msg.x, msg.y, msg.files)
               break
             }
           }
@@ -865,6 +918,30 @@ export function apply(ctx: HostContextLike): void {
     },
   })
 
+  const disposeProfilesRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: PROFILES_PATH,
+    auth: 'required',
+    handler: (req, res, peer) => {
+      const access = checkRouteAccess(ctx, req, peer)
+      if (!access.ok) {
+        res.writeHead(access.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: access.reason }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({
+        profiles: manager.listNamedProfiles(),
+        active: settingsStore.get().profileName,
+      }))
+    },
+  })
+
+  const prewarmTimer = setTimeout(() => {
+    void manager.prewarm()
+  }, 1500)
+  prewarmTimer.unref?.()
+
   const disposeUpgrade = ctx.webServer.registerUpgrade({
     path: WS_PATH,
     auth: 'required',
@@ -917,6 +994,7 @@ export function apply(ctx: HostContextLike): void {
   }
 
   ctx.effect(() => async () => {
+    clearTimeout(prewarmTimer)
     clearInterval(heartbeat)
     disposeSettingsSub()
     disposeInstallerSub()
@@ -932,6 +1010,7 @@ export function apply(ctx: HostContextLike): void {
     followActiveBySession.clear()
     activeTabViewers.clear()
     disposeUpgrade()
+    disposeProfilesRoute()
     disposeDoctorRoute()
     disposeHistoryRoute()
     disposeBookmarksRoute()

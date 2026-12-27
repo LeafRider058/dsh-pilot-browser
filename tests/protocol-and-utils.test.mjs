@@ -10,20 +10,21 @@ import {
   encodeScreencastFrame,
   FRAME_FORMAT_JPEG,
 } from '../src/shared/protocol.ts'
-import { normalizeAddressInput, extractHostLabel, unwrapRedirectUrl, isRedirectTrampolineUrl } from '../src/host/url-utils.ts'
+import { normalizeAddressInput, extractHostLabel, unwrapRedirectUrl, isRedirectTrampolineUrl, isBlockedTrackerOrAdUrl } from '../src/host/url-utils.ts'
 import { computeFittedStageSize, computeRemoteViewport } from '../src/client/viewport-layout.ts'
 import { detectLocalBrowser } from '../src/host/browser-detect.ts'
 import { PILOT_TOOL_NAMES, registerPilotBrowserTools, resolveSessionId } from '../src/host/pilot-tools.ts'
 import { rankParagraphsByQuery } from '../src/host/page-reader.ts'
 import { loadPilotBrowserSkill, parseSkillFile } from '../src/host/skill-loader.ts'
-import { formatPickedElementForChat, formatScreenshotForChat } from '../src/client/composer-bridge.ts'
+import { formatDiagnosticsForChat, formatPickedElementForChat, formatScreenshotForChat } from '../src/client/composer-bridge.ts'
 import { filterTabsByQuery } from '../src/client/tab-filter.ts'
 import { dispatchKeyEvent, dispatchMouseEvent } from '../src/host/input-bridge.ts'
 import { ScreencastController } from '../src/host/screencast-service.ts'
 import { AgentStatusTracker } from '../src/host/agent-status-tracker.ts'
 import { BrowserInstaller, parseInstallPercent } from '../src/host/browser-installer.ts'
 import { checkLocalAccess, checkRouteAccess, validateCdpEndpoint, validateExecutablePath } from '../src/host/local-auth.ts'
-import { buildChromiumLaunchArgs } from '../src/host/browser-session-manager.ts'
+import { buildChromiumLaunchArgs, BrowserSessionManager } from '../src/host/browser-session-manager.ts'
+import { TabDiagnosticsCollector } from '../src/host/diagnostics-collector.ts'
 import { BookmarksHistoryStore } from '../src/host/bookmarks-history-store.ts'
 import { classifyInterstitialSignals } from '../src/host/interstitial-detect.ts'
 import { SettingsStore } from '../src/host/settings-store.ts'
@@ -828,9 +829,11 @@ test('PilotBrowserSettingsSection onChange handlers survive React SyntheticEvent
                 ? 'session'
                 : h.props.value === 'webp'
                   ? 'jpeg'
-                  : h.props.value === 'fast'
-                    ? 'smooth'
-                    : 'baidu')
+                  : h.props.value === 'jpeg'
+                    ? 'png'
+                    : h.props.value === 'fast'
+                      ? 'smooth'
+                      : 'baidu')
           : 'https://example.org'
     const ev = {
       currentTarget: isCheckbox ? { checked: false } : { value: nextVal },
@@ -1471,6 +1474,131 @@ test('pruneOldScreenshots removes expired and excess shot-* files without touchi
     assert.throws(() => left(join(dir, 'shot-5-5.png')))
     assert.throws(() => left(join(dir, 'shot-6-6.png')))
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('computeRemoteViewport scales inversely with zoom and stays identical at zoom=1', () => {
+  const base = computeRemoteViewport(800, 600, 1, 'desktop', 1)
+  const zoomedIn = computeRemoteViewport(800, 600, 1, 'desktop', 1.25)
+  const zoomedOut = computeRemoteViewport(800, 600, 1, 'desktop', 0.75)
+  assert.ok(zoomedIn.width < base.width, 'zoom > 1 should reduce logical viewport width')
+  assert.ok(zoomedOut.width >= base.width, 'zoom < 1 should increase logical viewport width')
+  assert.deepEqual(computeRemoteViewport(800, 600, 1, 'responsive', 1), computeRemoteViewport(800, 600, 1, 'responsive'))
+})
+
+test('isBlockedTrackerOrAdUrl blocks common trackers and allows normal or malformed URLs', () => {
+  assert.equal(isBlockedTrackerOrAdUrl('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js'), true)
+  assert.equal(isBlockedTrackerOrAdUrl('https://hm.baidu.com/hm.js?abc'), true)
+  assert.equal(isBlockedTrackerOrAdUrl('https://www.google-analytics.com/collect'), true)
+  assert.equal(isBlockedTrackerOrAdUrl('https://github.com/deepseek-ai'), false)
+  assert.equal(isBlockedTrackerOrAdUrl('http://127.0.0.1:3000/api'), false)
+  assert.equal(isBlockedTrackerOrAdUrl('not-a-url'), false)
+})
+
+test('TabDiagnosticsCollector captures failed response bodies with redaction and notifies error count', async () => {
+  const listeners = new Map()
+  const fakePage = {
+    on(ev, fn) { listeners.set(ev, fn) },
+    off(ev) { listeners.delete(ev) },
+  }
+  const counts = []
+  const col = new TabDiagnosticsCollector()
+  const detach = col.attach(fakePage, (c) => counts.push(c))
+  listeners.get('console')({ type: () => 'error', text: () => 'Boom error' })
+  listeners.get('response')({
+    url: () => 'https://api.example.com/login?token=abc',
+    status: () => 500,
+    headers: () => ({ 'content-type': 'application/json' }),
+    text: async () => '{"error":"bad","token":"secret-123"}',
+    request: () => ({ method: () => 'POST', resourceType: () => 'fetch' }),
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(col.getErrorCount(), 2)
+  assert.ok(counts.includes(2))
+  const summary = col.getErrorSummary(10)
+  assert.equal(summary.networkErrors.length, 1)
+  assert.match(summary.networkErrors[0].url, /token=\*\*\*/)
+  assert.match(summary.networkErrors[0].responseBody || '', /"token":"\*\*\*"/)
+  assert.doesNotMatch(summary.networkErrors[0].responseBody || '', /secret-123/)
+  const formatted = formatDiagnosticsForChat(summary, 'https://example.com')
+  assert.match(formatted, /\[PILOT-BROWSER DIAGNOSTICS\]/)
+  assert.match(formatted, /Boom error/)
+  col.getSnapshot({ clear: true })
+  assert.equal(col.getErrorCount(), 0)
+  detach()
+})
+
+test('SettingsStore sanitizes v0.9.0 settings (profileName, blockAds, prewarmBrowser, screenshotFormat)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dpb-settings-v9-'))
+  try {
+    const store = new SettingsStore(join(dir, 'settings.json'))
+    const updated = store.update({
+      profileName: 'work/profile 1',
+      blockAds: true,
+      prewarmBrowser: true,
+      screenshotFormat: 'png',
+    })
+    assert.equal(updated.profileName, 'work_profile_1')
+    assert.equal(updated.blockAds, true)
+    assert.equal(updated.prewarmBrowser, true)
+    assert.equal(updated.screenshotFormat, 'png')
+    const invalid = store.update({ screenshotFormat: 'bmp' })
+    assert.equal(invalid.screenshotFormat, 'png')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('BrowserSessionManager.sweepIdleTabs hibernates background idle tab without closing active tab', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dpb-sleep-'))
+  const mgr = new BrowserSessionManager(new SettingsStore(join(dir, 'settings.json')), dir)
+  try {
+    let closedBg = false
+    let closedFg = false
+    const now = Date.now()
+    const makeTab = (tabId, url, title, lastActivityAt, onClose) => ({
+      key: `s1:${tabId}`,
+      sessionId: 's1',
+      tabId,
+      context: {},
+      page: { isClosed: () => false, close: async () => { onClose() } },
+      cdp: {},
+      screencast: { dispose: async () => {} },
+      diagnostics: {},
+      downloads: [],
+      refMap: new Map(),
+      resumeWaiters: new Set(),
+      dialogWaiters: new Set(),
+      actionLog: [],
+      listeners: new Set(),
+      snapshotRev: 0,
+      nextRefId: 1,
+      lastActivityAt,
+      pausedByUser: false,
+      pendingDialog: null,
+      cursorPos: { x: 0, y: 0 },
+      viewport: { width: 1280, height: 720, dpr: 1 },
+      navState: { url, title, loading: false, canGoBack: false, canGoForward: false },
+      hud: { phase: 'idle', label: 'ok', controlMode: 'human' },
+    })
+    const bg = makeTab('bg-1', 'https://bg.example.com', 'BG Tab', now - 60 * 60_000, () => { closedBg = true })
+    const fg = makeTab('fg-1', 'https://fg.example.com', 'FG Tab', now - 1000, () => { closedFg = true })
+    mgr.tabs.set(bg.key, bg)
+    mgr.tabs.set(fg.key, fg)
+    mgr.activeTabBySession.set('s1', 'fg-1')
+
+    const slept = await mgr.sweepIdleTabs(now)
+    assert.equal(slept, true)
+    assert.equal(closedBg, true, 'background idle tab must hibernate')
+    assert.equal(closedFg, false, 'active tab must stay alive')
+    const summaries = mgr.listTabSummaries('s1')
+    assert.equal(summaries.length, 2)
+    const sleptSummary = summaries.find((t) => t.tabId === 'bg-1')
+    assert.equal(sleptSummary?.sleeping, true)
+    assert.equal(sleptSummary?.title, 'BG Tab')
+  } finally {
+    await mgr.dispose()
     rmSync(dir, { recursive: true, force: true })
   }
 })

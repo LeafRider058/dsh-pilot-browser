@@ -1247,7 +1247,7 @@ export function createPilotBrowserTools(
 
   const screenshotTool: ToolDefinitionLike = {
     name: 'pilot_browser_screenshot',
-    description: 'Capture a screenshot (viewport, fullPage, or element ref crop) to disk. Pass annotate=true to overlay [eN] ref badges.',
+    description: 'Capture a screenshot (viewport, fullPage, or ref crop) to disk; pass annotate=true for [eN] badges.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1255,7 +1255,8 @@ export function createPilotBrowserTools(
         fullPage: { type: 'boolean' },
         ref: { type: 'string', description: 'Optional element ref to crop around.' },
         annotate: { type: 'boolean', description: 'Overlay [eN] Set-of-Marks boxes during capture.' },
-        format: { type: 'string', enum: ['png', 'jpeg'] },
+        format: { type: 'string', enum: ['png', 'jpeg'], description: 'Defaults to settings.screenshotFormat (jpeg).' },
+        quality: { type: 'number', description: 'JPEG quality 40-95 (default 84).' },
         tabId: { type: 'string' },
       },
     },
@@ -1279,7 +1280,7 @@ export function createPilotBrowserTools(
     },
     presentCall: () => ({ card: 'generic', title: '截取页面画面', kind: 'other' }),
     async execute(args, exec) {
-      const a = (args ?? {}) as { fullPage?: boolean; ref?: string; annotate?: boolean; format?: 'png' | 'jpeg'; tabId?: string }
+      const a = (args ?? {}) as { fullPage?: boolean; ref?: string; annotate?: boolean; format?: 'png' | 'jpeg'; quality?: number; tabId?: string }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
@@ -1294,7 +1295,8 @@ export function createPilotBrowserTools(
         fullPage: a.fullPage,
         clip,
         annotate: a.annotate,
-        format: a.format,
+        format: a.format ?? manager.getSettings().screenshotFormat,
+        quality: a.quality,
         signal: exec.signal,
       })
       manager.recordAction(tab, 'screenshot', `截图保存 (${res.width}x${res.height})`, res.path)
@@ -1630,6 +1632,7 @@ export function createPilotBrowserTools(
       additionalProperties: false,
       properties: {
         onlyErrors: { type: 'boolean', description: 'When true, only return console errors/pageerrors and failed/4xx+ network requests.' },
+        includeResponseBodies: { type: 'boolean', description: 'Include truncated failed HTTP response bodies (default true when onlyErrors=true).' },
         limit: { type: 'number', description: 'Max entries per category (1-100, default 40).' },
         clear: { type: 'boolean', description: 'Clear buffers after reading.' },
         tabId: { type: 'string' },
@@ -1650,11 +1653,12 @@ export function createPilotBrowserTools(
     },
     presentCall: () => ({ card: 'generic', title: '检查控制台与网络诊断', kind: 'other' }),
     async execute(args, exec) {
-      const a = (args ?? {}) as { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string }
+      const a = (args ?? {}) as { onlyErrors?: boolean; includeResponseBodies?: boolean; limit?: number; clear?: boolean; tabId?: string }
       const sessionId = resolveEffectiveSessionId(exec, manager, tracker)
       tracker?.registerAgentFromExec(sessionId, exec.agent)
       const tab = await manager.ensureActiveTab(sessionId, a.tabId, exec.signal)
       manager.revealTabOnce(sessionId, tab.tabId, tab.navState.url || undefined)
+      const includeBodies = a.includeResponseBodies ?? Boolean(a.onlyErrors)
       const snap = tab.diagnostics.getSnapshot({ onlyErrors: a.onlyErrors, limit: a.limit, clear: a.clear })
       const lines: string[] = [
         `Console (${snap.consoleEntries.length}):`,
@@ -1664,7 +1668,10 @@ export function createPilotBrowserTools(
         '',
         `Network (${snap.networkEntries.length}):`,
         ...(snap.networkEntries.length > 0
-          ? snap.networkEntries.map((n) => `- ${n.method} ${n.url} -> ${n.error ? `ERROR(${n.error})` : n.status}`)
+          ? snap.networkEntries.map((n) => {
+              const base = `- ${n.method} ${n.url} -> ${n.error ? `ERROR(${n.error})` : n.status}`
+              return includeBodies && n.responseBody ? `${base}\n  body: ${n.responseBody.replace(/\s+/g, ' ').slice(0, 600)}` : base
+            })
           : ['- (none)']),
       ]
       return {

@@ -988,6 +988,120 @@ const CSS_TEXT = `
   outline: none;
 }
 
+.dpb-tab-item[data-sleeping="true"],
+.dpb-tab-menu-item[data-sleeping="true"] {
+  opacity: 0.6;
+}
+
+.dpb-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.dpb-zoom-btn {
+  border: none;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 5px;
+  cursor: pointer;
+}
+
+.dpb-zoom-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.dpb-err-badge {
+  position: relative;
+}
+
+.dpb-err-count {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.dpb-mini-popover {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: min(320px, calc(100% - 16px));
+  max-height: 300px;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+  overflow: hidden;
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.dpb-mini-popover-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-weight: 600;
+}
+
+.dpb-mini-popover-body {
+  overflow-y: auto;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dpb-mini-item {
+  padding: 5px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  word-break: break-all;
+}
+
+.dpb-mini-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.dpb-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  border: 2px dashed rgba(96, 165, 250, 0.85);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #dbeafe;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 50;
+}
+
 .dpb-ime-sink {
   position: absolute;
   left: -9999px;

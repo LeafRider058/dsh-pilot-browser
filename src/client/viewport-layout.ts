@@ -23,39 +23,49 @@ export function computeRemoteViewport(
   containerH: number,
   dpr: number,
   mode: ViewportMode = 'desktop',
+  zoom = 1,
 ): { readonly width: number; readonly height: number; readonly dpr: number } {
   const safeDpr = Number.isFinite(dpr) ? clamp(dpr, 1, 2) : 1
+  const safeZoom = Number.isFinite(zoom) ? clamp(zoom, 0.5, 2.0) : 1
+  const scaleZoom = (w: number, h: number): { readonly width: number; readonly height: number; readonly dpr: number } => {
+    if (safeZoom === 1) return { width: w, height: h, dpr: safeDpr }
+    return {
+      width: clamp(Math.round(w / safeZoom), MIN_REMOTE_WIDTH, MAX_REMOTE_WIDTH),
+      height: clamp(Math.round(h / safeZoom), MIN_REMOTE_HEIGHT, MAX_REMOTE_HEIGHT),
+      dpr: safeDpr,
+    }
+  }
   if (!Number.isFinite(containerW) || !Number.isFinite(containerH) || containerW < 50 || containerH < 50) {
     return mode === 'desktop'
-      ? { width: DESKTOP_TARGET_WIDTH, height: 900, dpr: safeDpr }
-      : { width: 800, height: 720, dpr: safeDpr }
+      ? scaleZoom(DESKTOP_TARGET_WIDTH, 900)
+      : scaleZoom(800, 720)
   }
 
   if (mode === 'mobile') {
-    return { width: 390, height: 844, dpr: Math.min(2, safeDpr) }
+    const z = scaleZoom(390, 844)
+    return { width: z.width, height: z.height, dpr: Math.min(2, safeDpr) }
   }
   if (mode === 'tablet') {
-    return { width: 820, height: 1180, dpr: Math.min(2, safeDpr) }
+    const z = scaleZoom(820, 1180)
+    return { width: z.width, height: z.height, dpr: Math.min(2, safeDpr) }
   }
 
   const cw = Math.round(containerW)
   const ch = Math.round(containerH)
 
   if (mode === 'responsive' || cw >= DESKTOP_TARGET_WIDTH) {
-    return {
-      width: clamp(cw, MIN_REMOTE_WIDTH, MAX_REMOTE_WIDTH),
-      height: clamp(ch, MIN_REMOTE_HEIGHT, MAX_REMOTE_HEIGHT),
-      dpr: safeDpr,
-    }
+    return scaleZoom(
+      clamp(cw, MIN_REMOTE_WIDTH, MAX_REMOTE_WIDTH),
+      clamp(ch, MIN_REMOTE_HEIGHT, MAX_REMOTE_HEIGHT),
+    )
   }
 
   const width = DESKTOP_TARGET_WIDTH
   const aspectH = Math.round(containerH * (width / containerW))
-  return {
+  return scaleZoom(
     width,
-    height: clamp(aspectH, Math.max(360, ch), MAX_REMOTE_HEIGHT),
-    dpr: safeDpr,
-  }
+    clamp(aspectH, Math.max(360, ch), MAX_REMOTE_HEIGHT),
+  )
 }
 
 /**

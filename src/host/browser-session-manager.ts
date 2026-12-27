@@ -1,6 +1,6 @@
 /** Manages Playwright Chromium lifecycle, per-session BrowserContexts, and ManagedTabs. */
 
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core'
 import {
@@ -13,6 +13,8 @@ import {
   type CursorEventPayload,
   type DialogKind,
   type DoctorReport,
+  type DownloadItemSummary,
+  type DroppedFilePayload,
   type HudState,
   type PendingDialogInfo,
   type PilotBrowserSettings,
@@ -25,9 +27,16 @@ import { detectLocalBrowser } from './browser-detect.ts'
 import { TabDiagnosticsCollector } from './diagnostics-collector.ts'
 import type { LastSnapshotState, SnapshotRefTarget } from './dom-snapshot.ts'
 import { ScreencastController } from './screencast-service.ts'
-import { defaultDownloadsDir, defaultProfileRootDir, sanitizeProfileSegment, type SettingsStore } from './settings-store.ts'
+import {
+  defaultDownloadsDir,
+  defaultProfileRootDir,
+  defaultUploadsDir,
+  sanitizeProfileSegment,
+  type SettingsStore,
+} from './settings-store.ts'
 import {
   extractHostLabel,
+  isBlockedTrackerOrAdUrl,
   isLoopbackHttpUrl,
   isRedirectTrampolineUrl,
   normalizeAddressInput,
@@ -40,6 +49,8 @@ export interface TabEventListener {
   readonly onCursorEvent?: (cursor: CursorEventPayload) => void
   readonly onActionLog?: (entries: readonly ActionLogEntry[]) => void
   readonly onDialogState?: (dialog: PendingDialogInfo | null) => void
+  readonly onErrorCount?: (count: number) => void
+  readonly onDownloads?: (downloads: readonly DownloadItemSummary[]) => void
   readonly onFrame?: (frame: Uint8Array) => void
 }
 
@@ -180,13 +191,14 @@ export class BrowserSessionManager {
   private creatingSharedContext: Promise<BrowserContext> | null = null
   private readonly claimedInitialPages = new WeakSet<Page>()
   private readonly managedPages = new WeakSet<Page>()
+  private readonly adBlockContexts = new WeakSet<BrowserContext>()
   private readonly contexts = new Map<string, BrowserContext>()
   private readonly creatingContexts = new Map<string, Promise<BrowserContext>>()
   private readonly tabs = new Map<string, ManagedTab>()
   private readonly creatingTabs = new Map<string, Promise<ManagedTab>>()
   private readonly activeTabBySession = new Map<string, string>()
   private readonly lastKnownUrlByTab = new Map<string, string>()
-  private readonly sleepingTabs = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url: string }>()
+  private readonly sleepingTabs = new Map<string, { readonly sessionId: string; readonly tabId: string; readonly url: string; readonly title: string }>()
   private readonly turnEpochBySession = new Map<string, number>()
   private readonly revealedEpochBySession = new Map<string, number>()
   private revealSeq = 0
@@ -227,16 +239,39 @@ export class BrowserSessionManager {
     if (!Number.isFinite(sleepMin) || sleepMin <= 0) return false
     const thresholdMs = sleepMin * 60_000
 
+    let hibernatedAny = false
+    const affectedSessions = new Set<string>()
+    for (const [key, tab] of [...this.tabs.entries()]) {
+      if (isPhaseBusy(tab.hud.phase)) continue
+      if (tab.pendingDialog) continue
+      if (this.hasTabListeners(tab)) continue
+      if (tab.tabId === this.activeTabBySession.get(tab.sessionId)) continue
+      if (now - tab.lastActivityAt < thresholdMs) continue
+      const url = tab.navState.url || this.lastKnownUrlByTab.get(key) || ''
+      const title = tab.navState.title || extractHostLabel(url)
+      this.sleepingTabs.set(key, { sessionId: tab.sessionId, tabId: tab.tabId, url, title })
+      this.tabs.delete(key)
+      affectedSessions.add(tab.sessionId)
+      hibernatedAny = true
+      await tab.screencast.dispose().catch(() => undefined)
+      await tab.page.close().catch(() => undefined)
+    }
+    for (const sid of affectedSessions) {
+      this.emitTabsState(sid)
+    }
+
+    if (this.tabs.size === 0) return hibernatedAny
     for (const tab of this.tabs.values()) {
-      if (isPhaseBusy(tab.hud.phase)) return false
-      if (tab.pendingDialog) return false
-      if (this.hasTabListeners(tab)) return false
-      if (now - tab.lastActivityAt < thresholdMs) return false
+      if (isPhaseBusy(tab.hud.phase)) return hibernatedAny
+      if (tab.pendingDialog) return hibernatedAny
+      if (this.hasTabListeners(tab)) return hibernatedAny
+      if (now - tab.lastActivityAt < thresholdMs) return hibernatedAny
     }
 
     for (const tab of this.tabs.values()) {
       const url = tab.navState.url || this.lastKnownUrlByTab.get(tab.key) || ''
-      this.sleepingTabs.set(tab.key, { sessionId: tab.sessionId, tabId: tab.tabId, url })
+      const title = tab.navState.title || extractHostLabel(url)
+      this.sleepingTabs.set(tab.key, { sessionId: tab.sessionId, tabId: tab.tabId, url, title })
     }
     this.intentionalReset = true
     try {
@@ -292,9 +327,68 @@ export class BrowserSessionManager {
 
   getProfileDir(): string {
     const mode = this.getSettings().profileMode
-    if (mode === 'shared') return join(this.profileRootDir, 'default')
+    if (mode === 'shared') return join(this.profileRootDir, sanitizeProfileSegment(this.getSettings().profileName))
     if (mode === 'session') return join(this.profileRootDir, 'sessions')
     return '(无痕临时模式)'
+  }
+
+  listNamedProfiles(): string[] {
+    const set = new Set<string>(['default', sanitizeProfileSegment(this.getSettings().profileName)])
+    try {
+      if (existsSync(this.profileRootDir)) {
+        for (const name of readdirSync(this.profileRootDir)) {
+          if (name === 'sessions' || name.startsWith('.')) continue
+          try {
+            if (statSync(join(this.profileRootDir, name)).isDirectory()) {
+              set.add(name)
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [...set].sort()
+  }
+
+  async prewarm(): Promise<void> {
+    if (this.disposed) return
+    const settings = this.getSettings()
+    if (!settings.prewarmBrowser || settings.cdpEndpoint.trim()) return
+    if (!this.detectBrowser().found) return
+    try {
+      if (settings.profileMode === 'shared') {
+        await this.ensureSharedPersistentContext()
+      } else {
+        await this.ensureBrowser()
+      }
+    } catch {
+      // best effort warmup
+    }
+  }
+
+  private async attachAdBlockRoute(context: BrowserContext): Promise<void> {
+    if (!this.getSettings().blockAds || this.adBlockContexts.has(context)) return
+    this.adBlockContexts.add(context)
+    try {
+      await context.route('**/*', async (route) => {
+        if (!this.getSettings().blockAds) {
+          await route.continue().catch(() => undefined)
+          return
+        }
+        const req = route.request()
+        const url = req.url()
+        if (req.resourceType() !== 'document' && !isLoopbackHttpUrl(url) && isBlockedTrackerOrAdUrl(url)) {
+          await route.abort('blockedbyclient').catch(() => undefined)
+          return
+        }
+        await route.continue().catch(() => undefined)
+      })
+    } catch {
+      this.adBlockContexts.delete(context)
+    }
   }
 
   getSettings(): PilotBrowserSettings {
@@ -353,11 +447,20 @@ export class BrowserSessionManager {
       next.executablePath !== prev.executablePath ||
       next.proxyServer !== prev.proxyServer ||
       next.profileMode !== prev.profileMode ||
+      (next.profileMode === 'shared' && next.profileName !== prev.profileName) ||
       next.headless !== prev.headless ||
       next.cdpEndpoint !== prev.cdpEndpoint
     ) {
       await this.resetAllBrowsers()
       return
+    }
+    if (next.blockAds && !prev.blockAds) {
+      for (const ctx of this.getOpenContexts()) {
+        void this.attachAdBlockRoute(ctx)
+      }
+    }
+    if (next.prewarmBrowser && !prev.prewarmBrowser) {
+      void this.prewarm()
     }
     if (
       next.screencastQuality !== prev.screencastQuality ||
@@ -392,6 +495,7 @@ export class BrowserSessionManager {
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       },
     })
+    await this.attachAdBlockRoute(context)
     return context
   }
 
@@ -469,7 +573,7 @@ export class BrowserSessionManager {
     }
     if (!this.creatingSharedContext) {
       this.creatingSharedContext = (async () => {
-        const dir = join(this.profileRootDir, 'default')
+        const dir = join(this.profileRootDir, sanitizeProfileSegment(this.getSettings().profileName))
         const context = await this.launchPersistent(dir)
         context.on('close', () => {
           if (this.sharedPersistentContext === context) {
@@ -533,6 +637,7 @@ export class BrowserSessionManager {
               'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
             },
           })
+          await this.attachAdBlockRoute(context)
         }
         context.on('close', () => {
           if (this.contexts.get(sessionId) === context) {
@@ -743,7 +848,9 @@ export class BrowserSessionManager {
     const initialRawUrl = page.url()
     const initialUrl = initialRawUrl && initialRawUrl !== 'about:blank' ? initialRawUrl : ''
     const diagnostics = new TabDiagnosticsCollector()
-    const disposeDiagnostics = diagnostics.attach(page)
+    const disposeDiagnostics = diagnostics.attach(page, (count) => {
+      for (const l of managed.listeners) l.onErrorCount?.(count)
+    })
     this.managedPages.add(page)
 
     managed = {
@@ -872,6 +979,8 @@ export class BrowserSessionManager {
           })
           this.recordAction(managed, 'system', `下载失败 ${suggested}`, msg)
         }
+        const dlSummary = this.toDownloadSummaries(managed)
+        for (const l of managed.listeners) l.onDownloads?.(dlSummary)
       })()
     })
     page.on('domcontentloaded', () => {
@@ -1184,9 +1293,31 @@ export class BrowserSessionManager {
     return { tab: created, adopted: false }
   }
 
-  listTabs(sessionId: string): Array<{ tabId: string; url: string; title: string; active: boolean }> {
+  toDownloadSummaries(tab: ManagedTab): DownloadItemSummary[] {
+    return tab.downloads.slice(-30).map((d) => ({
+      id: d.id,
+      filename: d.filename,
+      path: d.path,
+      url: d.url,
+      status: d.status,
+      bytes: d.bytes ?? 0,
+      ts: d.ts,
+    }))
+  }
+
+  async wakeOrSwitchTab(sessionId: string, tabId: string): Promise<ManagedTab | undefined> {
+    const live = this.setActiveTab(sessionId, tabId)
+    if (live) return live
+    const key = `${sessionId}:${tabId}`
+    if (this.sleepingTabs.has(key)) {
+      return this.ensureTab(sessionId, tabId)
+    }
+    return undefined
+  }
+
+  listTabs(sessionId: string): Array<{ tabId: string; url: string; title: string; active: boolean; sleeping?: boolean }> {
     const activeId = this.activeTabBySession.get(sessionId)
-    const out: Array<{ tabId: string; url: string; title: string; active: boolean }> = []
+    const out: Array<{ tabId: string; url: string; title: string; active: boolean; sleeping?: boolean }> = []
     for (const tab of this.tabs.values()) {
       if (tab.sessionId === sessionId && !tab.page.isClosed()) {
         out.push({
@@ -1194,6 +1325,17 @@ export class BrowserSessionManager {
           url: tab.navState.url,
           title: tab.navState.title,
           active: tab.tabId === activeId,
+        })
+      }
+    }
+    for (const st of this.sleepingTabs.values()) {
+      if (st.sessionId === sessionId) {
+        out.push({
+          tabId: st.tabId,
+          url: st.url,
+          title: st.title || extractHostLabel(st.url),
+          active: false,
+          sleeping: true,
         })
       }
     }
@@ -1212,6 +1354,19 @@ export class BrowserSessionManager {
           loading: tab.navState.loading,
           active: tab.tabId === activeId,
           aiBusy: isPhaseBusy(tab.hud.phase),
+        })
+      }
+    }
+    for (const st of this.sleepingTabs.values()) {
+      if (st.sessionId === sessionId) {
+        out.push({
+          tabId: st.tabId,
+          url: st.url,
+          title: st.title || extractHostLabel(st.url),
+          loading: false,
+          active: false,
+          aiBusy: false,
+          sleeping: true,
         })
       }
     }
@@ -1635,7 +1790,112 @@ export class BrowserSessionManager {
     }
     tab.downloads.push(record)
     this.recordAction(tab, 'system', `已下载 ${safeName}`, outPath)
+    const dlSummary = this.toDownloadSummaries(tab)
+    for (const l of tab.listeners) l.onDownloads?.(dlSummary)
     return record
+  }
+
+  async dropFilesAtPoint(
+    tab: ManagedTab,
+    x: number,
+    y: number,
+    files: readonly DroppedFilePayload[],
+  ): Promise<{ readonly uploaded: number; readonly method: 'file_input' | 'drop_event' }> {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error('没有检测到可上传的文件')
+    }
+    const uploadsDir = defaultUploadsDir()
+    mkdirSync(uploadsDir, { recursive: true })
+    const filePaths: string[] = []
+    const inlineFiles: Array<{ name: string; mimeType: string; base64: string }> = []
+    let totalBytes = 0
+    const MAX_DROP_BYTES = 25 * 1024 * 1024
+
+    for (const f of files.slice(0, 10)) {
+      const safeName = basename(f.name || 'upload.bin').replace(/[^\w.\-\u4e00-\u9fff]/g, '_') || 'upload.bin'
+      if (f.localPath && existsSync(f.localPath) && statSync(f.localPath).isFile()) {
+        const size = statSync(f.localPath).size
+        totalBytes += size
+        if (totalBytes > MAX_DROP_BYTES) throw new Error('拖入文件总大小超过 25MB 上限')
+        filePaths.push(f.localPath)
+        continue
+      }
+      if (typeof f.base64 === 'string' && f.base64.length > 0) {
+        const buf = Buffer.from(f.base64, 'base64')
+        totalBytes += buf.byteLength
+        if (totalBytes > MAX_DROP_BYTES) throw new Error('拖入文件总大小超过 25MB 上限')
+        const outPath = join(uploadsDir, `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${safeName}`)
+        writeFileSync(outPath, buf)
+        filePaths.push(outPath)
+        inlineFiles.push({ name: safeName, mimeType: f.mimeType || 'application/octet-stream', base64: f.base64 })
+      }
+    }
+
+    if (filePaths.length === 0) {
+      throw new Error('无法读取拖入的文件内容')
+    }
+
+    // Try nearest <input type="file"> first
+    const tagged = await tab.page.evaluate(({ px, py }) => {
+      const inputs: HTMLInputElement[] = []
+      const walk = (root: Document | ShadowRoot): void => {
+        for (const el of root.querySelectorAll('input[type="file"]')) {
+          inputs.push(el as HTMLInputElement)
+        }
+        for (const host of root.querySelectorAll('*')) {
+          if (host.shadowRoot) walk(host.shadowRoot)
+        }
+      }
+      walk(document)
+      if (inputs.length === 0) return false
+      let best = inputs[0]
+      let bestDist = Infinity
+      for (const inp of inputs) {
+        const r = inp.getBoundingClientRect()
+        const cx = r.left + r.width / 2
+        const cy = r.top + r.height / 2
+        const dist = r.width > 0 && r.height > 0 ? Math.hypot(cx - px, cy - py) : 10000
+        if (dist < bestDist) {
+          bestDist = dist
+          best = inp
+        }
+      }
+      best.setAttribute('data-dpb-drop-target', '1')
+      return true
+    }, { px: x, py: y }).catch(() => false)
+
+    if (tagged) {
+      try {
+        await tab.page.locator('input[type="file"][data-dpb-drop-target="1"]').first().setInputFiles(filePaths)
+        await tab.page.evaluate(() => {
+          document.querySelector('[data-dpb-drop-target="1"]')?.removeAttribute('data-dpb-drop-target')
+        }).catch(() => undefined)
+        this.recordAction(tab, 'system', `拖入上传 ${filePaths.length} 个文件`, filePaths.map((p) => basename(p)).join(', '))
+        return { uploaded: filePaths.length, method: 'file_input' }
+      } catch {
+        await tab.page.evaluate(() => {
+          document.querySelector('[data-dpb-drop-target="1"]')?.removeAttribute('data-dpb-drop-target')
+        }).catch(() => undefined)
+      }
+    }
+
+    if (inlineFiles.length > 0) {
+      await tab.page.evaluate(({ px, py, items }) => {
+        const dt = new DataTransfer()
+        for (const item of items) {
+          const bin = atob(item.base64)
+          const bytes = new Uint8Array(bin.length)
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+          dt.items.add(new File([bytes], item.name, { type: item.mimeType }))
+        }
+        const target = document.elementFromPoint(px, py) || document.body || document.documentElement
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, clientX: px, clientY: py }))
+        }
+      }, { px: x, py: y, items: inlineFiles })
+    }
+    this.recordAction(tab, 'system', `拖入投放 ${filePaths.length} 个文件`)
+    return { uploaded: filePaths.length, method: 'drop_event' }
   }
 
   async closeTab(sessionId: string, tabId: string): Promise<void> {

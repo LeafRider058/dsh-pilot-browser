@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
   type ClipboardEvent,
   type CompositionEvent,
+  type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
@@ -19,11 +20,12 @@ import {
   INSTALL_BROWSER_PATH,
   type BookmarkEntry,
   type ContextMenuTargetInfo,
+  type DroppedFilePayload,
   type HistoryEntry,
   type PickedElementInfo,
   type ViewportMode,
 } from '../../shared/protocol.ts'
-import { formatPickedElementForChat, formatScreenshotForChat, insertIntoChatComposer } from '../composer-bridge.ts'
+import { formatDiagnosticsForChat, formatPickedElementForChat, formatScreenshotForChat, insertIntoChatComposer } from '../composer-bridge.ts'
 import { ensureStyles } from '../styles.ts'
 import { getTabSnapshot, subscribeTabStore, updateTabSnapshot } from '../tab-store.ts'
 import { resolveHttpUrl } from '../transport-url.ts'
@@ -93,7 +95,14 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const [bookmarks, setBookmarks] = useState<readonly BookmarkEntry[]>([])
   const [history, setHistory] = useState<readonly HistoryEntry[]>([])
   const [bhOpen, setBhOpen] = useState(false)
+  const [zoom, setZoom] = useState(1)
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [dlOpen, setDlOpen] = useState(false)
+  const [dragHover, setDragHover] = useState(false)
   const pendingCtxPosRef = useRef<{ x: number; y: number } | null>(null)
+  const addrInputRef = useRef<HTMLInputElement | null>(null)
+  const zoomRef = useRef(1)
+  zoomRef.current = zoom
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pickModeRef = useRef(false)
   pickModeRef.current = pickMode
@@ -118,7 +127,16 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   const remoteVpRef = useRef<{ width: number; height: number }>({ width: 1366, height: 900 })
   const viewportModeRef = useRef<ViewportMode>(viewportMode)
   viewportModeRef.current = viewportMode
-  const lastSentVpRef = useRef<{ width: number; height: number; dpr: number; stageWidth?: number; stageHeight?: number } | null>(null)
+  const ZOOM_PRESETS = [0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75]
+  const stepZoom = (dir: 1 | -1): void => {
+    setZoom((cur) => {
+      const idx = ZOOM_PRESETS.findIndex((z) => z >= cur - 0.01)
+      const base = idx === -1 ? ZOOM_PRESETS.length - 1 : idx
+      return ZOOM_PRESETS[Math.max(0, Math.min(ZOOM_PRESETS.length - 1, base + dir))]
+    })
+  }
+
+  const lastSentVpRef = useRef<{ width: number; height: number; dpr: number; stageWidth?: number; stageHeight?: number; zoom?: number } | null>(null)
   const canvasCtxRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null>(null)
   const composingRef = useRef(false)
   const lastComposedRef = useRef<{ text: string; at: number }>({ text: '', at: 0 })
@@ -135,7 +153,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     const nextW = Math.round(rect.width)
     const nextH = Math.round(rect.height)
     setContainerSize((prev) => (prev && prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }))
-    const vp = computeRemoteViewport(rect.width, rect.height, window.devicePixelRatio || 1, viewportModeRef.current)
+    const vp = computeRemoteViewport(rect.width, rect.height, window.devicePixelRatio || 1, viewportModeRef.current, zoomRef.current)
     const stage = computeFittedStageSize(rect.width, rect.height, vp.width, vp.height)
     const prevSent = lastSentVpRef.current
     if (
@@ -144,12 +162,13 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
       prevSent.width === vp.width &&
       prevSent.height === vp.height &&
       prevSent.dpr === vp.dpr &&
+      prevSent.zoom === zoomRef.current &&
       Math.abs((prevSent.stageWidth ?? 0) - stage.width) < 16 &&
       Math.abs((prevSent.stageHeight ?? 0) - stage.height) < 16
     ) {
       return
     }
-    const payload = { width: vp.width, height: vp.height, dpr: vp.dpr, stageWidth: stage.width, stageHeight: stage.height }
+    const payload = { width: vp.width, height: vp.height, dpr: vp.dpr, stageWidth: stage.width, stageHeight: stage.height, zoom: zoomRef.current }
     lastSentVpRef.current = payload
     wsRef.current?.resize(vp.width, vp.height, vp.dpr, stage.width, stage.height)
   }
@@ -173,6 +192,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           rect?.height ?? 0,
           window.devicePixelRatio || 1,
           viewportModeRef.current,
+          zoomRef.current,
         )
         const stage = rect && rect.width >= 50 && rect.height >= 50
           ? computeFittedStageSize(rect.width, rect.height, vp.width, vp.height)
@@ -209,6 +229,8 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           tabs: msg.tabs ?? prev.tabs,
           activeTabId: msg.activeTabId ?? msg.tabId,
           dialog: msg.dialog ?? null,
+          errorCount: msg.errorCount ?? 0,
+          downloads: msg.downloads ?? prev.downloads,
           browser: msg.browser,
           settings: msg.settings ?? prev.settings,
           hostError: undefined,
@@ -312,6 +334,25 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
           settings,
         }))
       },
+      onErrorCount: (count) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          errorCount: count,
+        }))
+      },
+      onDiagnosticsState: (summary) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          errorCount: summary.errorCount,
+          diagnostics: summary,
+        }))
+      },
+      onDownloadsState: (downloads) => {
+        updateTabSnapshot(tab.id, (prev) => ({
+          ...prev,
+          downloads,
+        }))
+      },
       onHostError: (message) => {
         updateTabSnapshot(tab.id, (prev) => ({
           ...prev,
@@ -372,7 +413,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
   useEffect(() => {
     syncViewportSize(true)
-  }, [viewportMode])
+  }, [viewportMode, zoom])
 
   useEffect(() => {
     const el = wrapRef.current
@@ -443,7 +484,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     }
   }, [])
 
-  const { navState, hud, actionLog, tabs, activeTabId, dialog, connected, browser, installState, settings, hostError } = snap
+  const { navState, hud, actionLog, tabs, activeTabId, dialog, errorCount, diagnostics, downloads, connected, browser, installState, settings, hostError } = snap
   const hasUrl = Boolean(navState.url)
   const displayError = navState.error || hostError
   const isPausedOrWaiting = hud.pausedByUser || hud.phase === 'paused_by_user' || hud.phase === 'waiting_human'
@@ -500,6 +541,11 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
   }
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>): void => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault()
+      stepZoom(e.deltaY < 0 ? 1 : -1)
+      return
+    }
     triggerAutoTakeover()
     const rect = canvasRef.current?.getBoundingClientRect()
     const scaleFactor = rect && rect.width > 0
@@ -547,6 +593,53 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault()
       setFindOpen(true)
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+      e.preventDefault()
+      addrInputRef.current?.focus()
+      addrInputRef.current?.select()
+      return
+    }
+    if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') || e.key === 'F5') {
+      e.preventDefault()
+      wsRef.current?.reload()
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
+      e.preventDefault()
+      wsRef.current?.newTab()
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+      e.preventDefault()
+      wsRef.current?.closeTab(activeTabId ?? undefined)
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
+      e.preventDefault()
+      stepZoom(1)
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === '-') {
+      e.preventDefault()
+      stepZoom(-1)
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+      e.preventDefault()
+      setZoom(1)
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault()
+      if (isPausedOrWaiting) {
+        wsRef.current?.resumeAi()
+        showToast('已交回 AI 继续执行', 1500)
+      } else if (isAiWorking) {
+        wsRef.current?.takeover()
+        showToast('已暂停 AI 并由您接管', 1500)
+      }
       return
     }
     if (e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') return
@@ -654,6 +747,7 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
 
         <form className="dpb-addr-form" onSubmit={handleNavigateSubmit}>
           <input
+            ref={addrInputRef}
             className="dpb-addr-input"
             value={draftUrl}
             placeholder="输入任意网址或搜索词，按回车打开…"
@@ -754,6 +848,53 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
             </svg>
           </button>
 
+          <div className="dpb-zoom-group" aria-label="页面缩放">
+            <button type="button" className="dpb-zoom-btn" title="缩小 (Ctrl+-)" onClick={() => stepZoom(-1)}>−</button>
+            <button type="button" className="dpb-zoom-btn" title="重置为 100% (Ctrl+0)" onClick={() => setZoom(1)}>
+              {Math.round(zoom * 100)}%
+            </button>
+            <button type="button" className="dpb-zoom-btn" title="放大 (Ctrl++)" onClick={() => stepZoom(1)}>+</button>
+          </div>
+
+          <button
+            type="button"
+            className="dpb-btn dpb-err-badge"
+            data-active={diagOpen ? 'true' : 'false'}
+            title={errorCount > 0 ? `${errorCount} 条控制台/网络报错` : '控制台与网络报错'}
+            aria-label="控制台与网络报错"
+            onClick={() => {
+              const next = !diagOpen
+              setDiagOpen(next)
+              setDlOpen(false)
+              if (next) wsRef.current?.getDiagnostics()
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.2l6 11.1H2L8 2.2z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+              <path d="M8 6.4v3.4M8 11.3v.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+            {errorCount > 0 && <span className="dpb-err-count">{errorCount > 99 ? '99+' : errorCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            className="dpb-btn dpb-err-badge"
+            data-active={dlOpen ? 'true' : 'false'}
+            title="下载列表"
+            aria-label="下载列表"
+            onClick={() => {
+              const next = !dlOpen
+              setDlOpen(next)
+              setDiagOpen(false)
+              if (next) wsRef.current?.getDownloads()
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.5v7.5M5 7.5l3 3 3-3M2.5 12.8h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {downloads.length > 0 && <span className="dpb-err-count" style={{ background: '#2563eb' }}>{downloads.length}</span>}
+          </button>
+
           <button
             type="button"
             className="dpb-vp-btn"
@@ -810,7 +951,54 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
         </div>
       )}
 
-      <div ref={wrapRef} className="dpb-viewport-wrap" data-phase={settings.showStatusHud ? hud.phase : 'idle'}>
+      <div
+        ref={wrapRef}
+        className="dpb-viewport-wrap"
+        data-phase={settings.showStatusHud ? hud.phase : 'idle'}
+        onDragOver={(e: DragEvent<HTMLDivElement>) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault()
+            if (!dragHover) setDragHover(true)
+          }
+        }}
+        onDragLeave={() => {
+          if (dragHover) setDragHover(false)
+        }}
+        onDrop={(e: DragEvent<HTMLDivElement>) => {
+          setDragHover(false)
+          const dropped = e.dataTransfer?.files
+          if (!dropped || dropped.length === 0) return
+          e.preventDefault()
+          const canvasRect = canvasRef.current?.getBoundingClientRect()
+          const x = canvasRect && canvasRect.width > 0
+            ? Math.round(((e.clientX - canvasRect.left) / canvasRect.width) * remoteVpRef.current.width)
+            : Math.round(remoteVpRef.current.width / 2)
+          const y = canvasRect && canvasRect.height > 0
+            ? Math.round(((e.clientY - canvasRect.top) / canvasRect.height) * remoteVpRef.current.height)
+            : Math.round(remoteVpRef.current.height / 2)
+          const fileList = Array.from(dropped).slice(0, 10)
+          void Promise.all(
+            fileList.map(async (f): Promise<DroppedFilePayload> => {
+              const maybePath = (f as File & { path?: string }).path
+              if (typeof maybePath === 'string' && maybePath.length > 0) {
+                return { name: f.name, mimeType: f.type, localPath: maybePath }
+              }
+              const buf = await f.arrayBuffer()
+              const bytes = new Uint8Array(buf)
+              let binary = ''
+              for (let i = 0; i < bytes.byteLength; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+              }
+              return { name: f.name, mimeType: f.type, base64: btoa(binary) }
+            }),
+          ).then((payload) => {
+            wsRef.current?.dropFiles(x, y, payload)
+            showToast(`正在上传 ${payload.length} 个文件…`, 2000)
+          }).catch(() => {
+            showToast('读取拖入文件失败', 2000)
+          })
+        }}
+      >
         <textarea
           ref={imeRef}
           className="dpb-ime-sink"
@@ -926,6 +1114,85 @@ export function PilotBrowserBody({ sessionId, useTabInfo }: PilotBrowserBodyProp
                   插入对话
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {dragHover && (
+          <div className="dpb-drop-overlay">松开上传文件到当前页面</div>
+        )}
+
+        {diagOpen && (
+          <div className="dpb-mini-popover" role="dialog" aria-label="控制台与网络报错">
+            <div className="dpb-mini-popover-hdr">
+              <span>报错诊断 ({diagnostics?.errorCount ?? errorCount})</span>
+              <span className="dpb-mini-actions">
+                <button
+                  type="button"
+                  className="dpb-zoom-btn"
+                  onClick={() => {
+                    if (!diagnostics) return
+                    const text = formatDiagnosticsForChat(diagnostics, navState.url)
+                    void insertIntoChatComposer(sessionId, text).then((res) => {
+                      showToast(res.method === 'composer' ? '已将报错发送至对话输入框' : '已复制报错信息')
+                    })
+                    setDiagOpen(false)
+                  }}
+                >
+                  发给 AI
+                </button>
+                <button type="button" className="dpb-zoom-btn" onClick={() => wsRef.current?.clearDiagnostics()}>
+                  清空
+                </button>
+                <button type="button" className="dpb-zoom-btn" onClick={() => setDiagOpen(false)}>×</button>
+              </span>
+            </div>
+            <div className="dpb-mini-popover-body">
+              {(!diagnostics || (diagnostics.consoleErrors.length === 0 && diagnostics.networkErrors.length === 0)) ? (
+                <div className="dpb-mini-item">暂无报错记录</div>
+              ) : (
+                <>
+                  {diagnostics.consoleErrors.map((c, idx) => (
+                    <div key={`c-${idx}`} className="dpb-mini-item">
+                      <strong>[{c.level}]</strong> {c.text}
+                    </div>
+                  ))}
+                  {diagnostics.networkErrors.map((n, idx) => (
+                    <div key={`n-${idx}`} className="dpb-mini-item">
+                      <strong>{n.method} {n.error ?? n.status}</strong> {n.url}
+                      {n.responseBody && <div style={{ opacity: 0.8, marginTop: 2 }}>{n.responseBody.slice(0, 180)}</div>}
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {dlOpen && (
+          <div className="dpb-mini-popover" role="dialog" aria-label="下载列表">
+            <div className="dpb-mini-popover-hdr">
+              <span>下载记录 ({downloads.length})</span>
+              <span className="dpb-mini-actions">
+                <button type="button" className="dpb-zoom-btn" onClick={() => wsRef.current?.openDownloadDir()}>
+                  打开目录
+                </button>
+                <button type="button" className="dpb-zoom-btn" onClick={() => setDlOpen(false)}>×</button>
+              </span>
+            </div>
+            <div className="dpb-mini-popover-body">
+              {downloads.length === 0 ? (
+                <div className="dpb-mini-item">暂无下载文件</div>
+              ) : (
+                [...downloads].reverse().map((d) => (
+                  <div key={d.id} className="dpb-mini-item" style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                    <span>{d.filename}</span>
+                    <button type="button" className="dpb-zoom-btn" onClick={() => wsRef.current?.openDownloadDir(d.path)}>
+                      定位
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         )}

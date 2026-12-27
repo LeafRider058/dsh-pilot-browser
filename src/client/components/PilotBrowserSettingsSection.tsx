@@ -6,6 +6,7 @@ import {
   DEFAULT_PILOT_SETTINGS,
   DOCTOR_PATH,
   INSTALL_BROWSER_PATH,
+  PROFILES_PATH,
   SETTINGS_PATH,
   type ActionSpeedMode,
   type BrowserDetectResult,
@@ -15,6 +16,7 @@ import {
   type PilotBrowserSettings,
   type ProfileMode,
   type ScreencastFormat,
+  type ScreenshotFormat,
   type SearchEngineId,
   type ViewportMode,
 } from '../../shared/protocol.ts'
@@ -48,6 +50,7 @@ export function PilotBrowserSettingsSection(): ReactNode {
   const [cookieBusy, setCookieBusy] = useState(false)
   const [doctor, setDoctor] = useState<DoctorReport | null>(null)
   const [doctorBusy, setDoctorBusy] = useState(false)
+  const [namedProfiles, setNamedProfiles] = useState<readonly string[]>(['default'])
 
   const runDoctor = async (): Promise<void> => {
     setDoctorBusy(true)
@@ -129,6 +132,12 @@ export function PilotBrowserSettingsSection(): ReactNode {
   useEffect(() => {
     void loadSettings()
     void loadCookies()
+    void fetch(resolveHttpUrl(PROFILES_PATH), { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { profiles?: string[] } | null) => {
+        if (d && Array.isArray(d.profiles) && d.profiles.length > 0) setNamedProfiles(d.profiles)
+      })
+      .catch(() => undefined)
   }, [loadSettings, loadCookies])
 
   useEffect(() => {
@@ -391,6 +400,50 @@ export function PilotBrowserSettingsSection(): ReactNode {
         </label>
 
         <label className="dpb-settings-field">
+          <span className="dpb-settings-label">默认截图格式</span>
+          <select
+            className="dpb-settings-input"
+            value={settings.screenshotFormat}
+            onChange={(e) => {
+              const screenshotFormat = e.currentTarget.value as ScreenshotFormat
+              setSettings((s) => ({ ...s, screenshotFormat }))
+            }}
+          >
+            <option value="jpeg">JPEG（推荐，体积小、AI 读图更快）</option>
+            <option value="png">PNG（无损像素级对比）</option>
+          </select>
+        </label>
+
+        {settings.profileMode === 'shared' && (
+          <label className="dpb-settings-field">
+            <span className="dpb-settings-label">共享 Profile 名称（切换不同账号登录态）</span>
+            <input
+              className="dpb-settings-input"
+              value={settings.profileName}
+              placeholder="default / work / test"
+              onChange={(e) => {
+                const profileName = e.currentTarget.value
+                setSettings((s) => ({ ...s, profileName }))
+              }}
+            />
+            {namedProfiles.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                {namedProfiles.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className="dpb-chip"
+                    onClick={() => setSettings((s) => ({ ...s, profileName: p }))}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            )}
+          </label>
+        )}
+
+        <label className="dpb-settings-field">
           <span className="dpb-settings-label">画面串流清晰度：{settings.screencastQuality}%</span>
           <input
             type="range"
@@ -459,6 +512,28 @@ export function PilotBrowserSettingsSection(): ReactNode {
             onChange={(e) => {
               const headless = e.currentTarget.checked
               setSettings((s) => ({ ...s, headless }))
+            }}
+          />
+        </label>
+        <label className="dpb-settings-toggle">
+          <span>拦截常见广告与埋点请求（加速重型网页加载）</span>
+          <input
+            type="checkbox"
+            checked={settings.blockAds}
+            onChange={(e) => {
+              const blockAds = e.currentTarget.checked
+              setSettings((s) => ({ ...s, blockAds }))
+            }}
+          />
+        </label>
+        <label className="dpb-settings-toggle">
+          <span>启动时后台预热浏览器（降低首次打开延迟）</span>
+          <input
+            type="checkbox"
+            checked={settings.prewarmBrowser}
+            onChange={(e) => {
+              const prewarmBrowser = e.currentTarget.checked
+              setSettings((s) => ({ ...s, prewarmBrowser }))
             }}
           />
         </label>

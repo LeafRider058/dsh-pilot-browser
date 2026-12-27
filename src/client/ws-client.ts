@@ -10,6 +10,9 @@ import {
   type ContextMenuTargetInfo,
   type CursorEventPayload,
   type DecodedScreencastFrame,
+  type DiagnosticsSummary,
+  type DownloadItemSummary,
+  type DroppedFilePayload,
   type ElementBBox,
   type HostMessage,
   type KeyEventKind,
@@ -49,6 +52,9 @@ export interface WsClientCallbacks {
   readonly onContextMenuInfo?: (info: ContextMenuTargetInfo) => void
   readonly onBrowserInstallState?: (install: BrowserInstallState, browser?: BrowserDetectResult) => void
   readonly onSettingsUpdated?: (settings: PilotBrowserSettings) => void
+  readonly onDiagnosticsState?: (summary: DiagnosticsSummary) => void
+  readonly onDownloadsState?: (downloads: readonly DownloadItemSummary[]) => void
+  readonly onErrorCount?: (count: number) => void
   readonly onHostError: (message: string) => void
   readonly onFrame: (frame: { readonly seq: number; readonly width: number; readonly height: number; readonly bitmap: ImageBitmap }) => void
 }
@@ -130,6 +136,9 @@ export class PilotBrowserWsClient {
           else if (msg.type === 'context_menu_info') this.cb.onContextMenuInfo?.(msg.info)
           else if (msg.type === 'browser_install_state') this.cb.onBrowserInstallState?.(msg.install, msg.browser)
           else if (msg.type === 'settings_updated') this.cb.onSettingsUpdated?.(msg.settings)
+          else if (msg.type === 'diagnostics_state') this.cb.onDiagnosticsState?.(msg.summary)
+          else if (msg.type === 'downloads_state') this.cb.onDownloadsState?.(msg.downloads)
+          else if (msg.type === 'error_count') this.cb.onErrorCount?.(msg.count)
           else if (msg.type === 'error') this.cb.onHostError(msg.message)
         } catch {
           // ignore malformed messages
@@ -318,6 +327,26 @@ export class PilotBrowserWsClient {
 
   queryContextMenu(x: number, y: number): void {
     this.send({ type: 'context_menu_query', x, y })
+  }
+
+  getDiagnostics(): void {
+    this.send({ type: 'get_diagnostics' })
+  }
+
+  clearDiagnostics(): void {
+    this.send({ type: 'clear_diagnostics' })
+  }
+
+  getDownloads(): void {
+    this.send({ type: 'get_downloads' })
+  }
+
+  openDownloadDir(path?: string): void {
+    this.send({ type: 'open_download_dir', ...(path ? { path } : {}) })
+  }
+
+  dropFiles(x: number, y: number, files: readonly DroppedFilePayload[]): void {
+    this.send({ type: 'drop_files', x, y, files })
   }
 
   dispose(): void {

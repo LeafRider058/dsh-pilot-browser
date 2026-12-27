@@ -165,7 +165,11 @@ export function TabStrip({
               aria-selected={isActive}
               className="dpb-tab-item"
               data-active={isActive ? 'true' : 'false'}
-              title={t.url ? `${t.title || '新标签页'}\n${t.url}` : t.title || '新标签页'}
+              data-sleeping={t.sleeping ? 'true' : 'false'}
+              title={
+                (t.url ? `${t.title || '新标签页'}\n${t.url}` : t.title || '新标签页') +
+                (t.sleeping ? '\n（已休眠，点击恢复）' : '')
+              }
               onClick={() => {
                 if (!isActive) onSwitchTab(t.tabId)
               }}
@@ -265,6 +269,7 @@ export function TabStrip({
                     key={t.tabId}
                     className="dpb-tab-menu-item"
                     data-active={isActive ? 'true' : 'false'}
+                    data-sleeping={t.sleeping ? 'true' : 'false'}
                     onClick={() => {
                       if (!isActive) onSwitchTab(t.tabId)
                       setMenuOpen(false)

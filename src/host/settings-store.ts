@@ -9,6 +9,7 @@ import {
   type PilotBrowserSettings,
   type ProfileMode,
   type ScreencastFormat,
+  type ScreenshotFormat,
   type SearchEngineId,
   type ViewportMode,
 } from '../shared/protocol.ts'
@@ -17,6 +18,7 @@ const VALID_SEARCH_ENGINES = new Set<SearchEngineId>(['bing', 'google', 'baidu',
 const VALID_VIEWPORT_MODES = new Set<ViewportMode>(['desktop', 'responsive', 'mobile', 'tablet'])
 const VALID_PROFILE_MODES = new Set<ProfileMode>(['shared', 'session', 'ephemeral'])
 const VALID_SCREENCAST_FORMATS = new Set<ScreencastFormat>(['webp', 'jpeg'])
+const VALID_SCREENSHOT_FORMATS = new Set<ScreenshotFormat>(['jpeg', 'png'])
 const VALID_ACTION_SPEEDS = new Set<ActionSpeedMode>(['fast', 'smooth'])
 
 export function defaultSettingsFilePath(): string {
@@ -47,6 +49,11 @@ export function defaultScreenshotsDir(): string {
 export function defaultDownloadsDir(): string {
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   return join(dshHome, 'pilot-browser', 'downloads')
+}
+
+export function defaultUploadsDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return join(dshHome, 'pilot-browser', 'uploads')
 }
 
 export function sanitizeProfileSegment(raw: string): string {
@@ -94,6 +101,16 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
       ? (obj.screencastFormat as ScreencastFormat)
       : base.screencastFormat
 
+  const screenshotFormat =
+    typeof obj.screenshotFormat === 'string' && VALID_SCREENSHOT_FORMATS.has(obj.screenshotFormat as ScreenshotFormat)
+      ? (obj.screenshotFormat as ScreenshotFormat)
+      : base.screenshotFormat
+
+  const profileName =
+    typeof obj.profileName === 'string' && obj.profileName.trim().length > 0
+      ? sanitizeProfileSegment(obj.profileName)
+      : base.profileName
+
   const actionSpeed =
     typeof obj.actionSpeed === 'string' && VALID_ACTION_SPEEDS.has(obj.actionSpeed as ActionSpeedMode)
       ? (obj.actionSpeed as ActionSpeedMode)
@@ -114,7 +131,9 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
     searchEngine,
     viewportMode,
     profileMode,
+    profileName,
     screencastFormat,
+    screenshotFormat,
     actionSpeed,
     executablePath: typeof obj.executablePath === 'string' ? obj.executablePath.trim() : base.executablePath,
     proxyServer: typeof obj.proxyServer === 'string' ? obj.proxyServer.trim() : base.proxyServer,
@@ -122,6 +141,8 @@ function sanitizeSettings(raw: unknown, base: PilotBrowserSettings = DEFAULT_PIL
     headless: typeof obj.headless === 'boolean' ? obj.headless : base.headless,
     cdpEndpoint: typeof obj.cdpEndpoint === 'string' ? obj.cdpEndpoint.trim() : base.cdpEndpoint,
     idleSleepMinutes,
+    blockAds: typeof obj.blockAds === 'boolean' ? obj.blockAds : base.blockAds,
+    prewarmBrowser: typeof obj.prewarmBrowser === 'boolean' ? obj.prewarmBrowser : base.prewarmBrowser,
     subagentInheritance:
       typeof obj.subagentInheritance === 'boolean' ? obj.subagentInheritance : base.subagentInheritance,
     showVirtualCursor:
